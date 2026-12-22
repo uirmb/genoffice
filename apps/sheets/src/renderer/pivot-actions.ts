@@ -265,6 +265,11 @@ export function pivotEditInitial(ctx: PivotActionContext): PivotEditSeed | null 
     definition.fields.some(
       (field) => field.grouping !== undefined || field.formula !== undefined,
     ) ||
+    definition.dataFields.some(
+      ({ showDataAs }) =>
+        showDataAs !== undefined &&
+        !['percentOfTotal', 'percentOfRow', 'percentOfCol'].includes(showDataAs),
+    ) ||
     definition.filters.length > 0 ||
     definition.pageFields.length > 0
   ) {
@@ -319,7 +324,11 @@ export function pivotEditInitial(ctx: PivotActionContext): PivotEditSeed | null 
       values: definition.dataFields.map((dataField) => ({
         fieldIndex: dataField.field,
         agg: dataField.subtotal as 'sum' | 'count' | 'average' | 'max' | 'min',
-        ...(dataField.showDataAs !== undefined ? { showDataAs: dataField.showDataAs } : {}),
+        ...(dataField.showDataAs === 'percentOfTotal' ||
+        dataField.showDataAs === 'percentOfRow' ||
+        dataField.showDataAs === 'percentOfCol'
+          ? { showDataAs: dataField.showDataAs }
+          : {}),
       })),
       targetCell: `${columnLabel(bounds.startColumn)}${bounds.startRow + 1}`,
     },

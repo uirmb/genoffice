@@ -1,4 +1,4 @@
-import { REWRITE_SKIP_RE } from '../domain/formula-segments'
+import { splitFormulaForRewrite } from '../domain/formula-shift'
 /// Structural row/column transforms for worksheet XML. Operations replay in
 /// order; each rewrites row/cell addresses, same-sheet formula references,
 /// merges, and range-scoped features (hyperlinks, autoFilter, data
@@ -1014,8 +1014,7 @@ export function shiftFormulaText(
   axis: Axis,
   qualifiedOnly = false,
 ): string {
-  return formula
-    .split(REWRITE_SKIP_RE)
+  return splitFormulaForRewrite(formula)
     .map((segment, index) =>
       index % 2 === 1
         ? segment
