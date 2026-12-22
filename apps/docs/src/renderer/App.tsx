@@ -1635,6 +1635,7 @@ export function App() {
       setLastPageNo(null)
       return
     }
+    if (showPagePreview) return
     const scroller = document.querySelector('.editor-scroll')
     if (!scroller) return
     const factor = zoom / 100
@@ -2095,6 +2096,7 @@ export function App() {
     editor,
     viewMode,
     readMode,
+    showPagePreview,
     blockMetaOf,
     pageFootnotesOf,
     endnoteItems,
@@ -3182,6 +3184,9 @@ export function App() {
               headerEven: doc.parsed.headerEven?.images,
               footerEven: doc.parsed.footerEven?.images,
             },
+          }}
+          clearPageGaps={() => {
+            if (editor) setPageGaps(editor.view, [])
           }}
           watermark={watermark}
           pageColor={pageColor}

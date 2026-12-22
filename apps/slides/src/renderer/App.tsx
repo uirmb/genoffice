@@ -1763,8 +1763,13 @@ export function App() {
       for (const n of nodes) {
         if (n.type === 'picture' && n.dataUrl) urls.add(n.dataUrl)
         if ((n.type === 'shape' || n.type === 'text') && n.fill) addFillUrl(n.fill)
+        if (n.type === 'chart') {
+          addFillUrl(n.bgFill)
+          addFillUrl(n.plotRect?.fill)
+        }
         if (n.type === 'group' && Array.isArray(n.children)) walk(n.children)
         if (n.type === 'table' && Array.isArray(n.cells)) {
+          addFillUrl(n.bgFill)
           for (const c of n.cells) if (c.fill) addFillUrl(c.fill)
         }
       }

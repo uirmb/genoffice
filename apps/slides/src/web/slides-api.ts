@@ -9,6 +9,9 @@ import type {
 import { OFFICE_PROTOCOL_VERSION, type HostToEditorMessage } from '@genoffice/office-protocol'
 import {
   addElement,
+  addChart,
+  editChartElement,
+  getChartElementData,
   addPicture,
   addSection,
   builtinLayoutInfos,
@@ -58,7 +61,9 @@ import {
   collectParagraphFormatPatches,
   levelsChanged,
 } from '../main/edit-text'
-import type { MenuCommand, OpenResult, SlidesApi } from '../shared/ipc'
+import { CHART_COLOR_SCHEMES, chartColorSchemes } from '../shared/chart-colors'
+import { tMain } from '../main/i18n-main'
+import type { AddChartOp, EditChartOp, MenuCommand, OpenResult, SlidesApi } from '../shared/ipc'
 
 const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 const IMAGE_MIMES = [
@@ -106,6 +111,7 @@ function mimeForPath(path: string): string {
   if (ext === 'gif') return 'image/gif'
   if (ext === 'bmp') return 'image/bmp'
   if (ext === 'webp') return 'image/webp'
+  if (ext === 'emf' || ext === 'wmf') return `image/x-${ext}`
   if (ext === 'svg') return 'image/svg+xml'
   return 'application/octet-stream'
 }
@@ -485,6 +491,26 @@ export function createSlidesWebController(
     const baseWidthPx = session.opened.deck.size.cx / EMU_PER_PX_96
     const scale = fitWidthPx / baseWidthPx
     return (px: number) => Math.round((px / scale) * EMU_PER_PX_96)
+  }
+
+  const chartSchemes = (opened: OpenedPptx) =>
+    chartColorSchemes(opened, (key, params) => tMain(currentLang, key, params))
+
+  // Snapshot before mutating. A rejected chart edit must not clear redo or
+  // attach history to a new presentation opened while compression was pending.
+  const changeChart = async <T>(mutate: (active: WebSession) => T | null): Promise<T | null> => {
+    if (mode !== 'edit' || !session) return null
+    const active = session
+    const opened = active.opened
+    const bytes = await snapshot()
+    if (!bytes || session !== active || active.opened !== opened || mode !== 'edit') return null
+    const result = mutate(active)
+    if (!result) return null
+    active.undoStack.push(bytes)
+    if (active.undoStack.length > 50) active.undoStack.shift()
+    active.redoStack = []
+    setDirtyState(true)
+    return result
   }
 
   const explicit: Record<PropertyKey, unknown> = {
@@ -1120,8 +1146,51 @@ export function createSlidesWebController(
     nativeClipboard: async (op: 'cut' | 'copy' | 'paste') => document.execCommand(op),
     beginHistoryBatch: async () => false,
     endHistoryBatch: async () => null,
-    getChartColorSchemes: async () => null,
-    getChartData: async () => null,
+    getChartColorSchemes: async () => (session ? chartSchemes(session.opened) : null),
+    getChartData: async (index: number, sourceId: string) => {
+      const slide = requireSlide(index)
+      return slide ? getChartElementData(slide, sourceId) : null
+    },
+    addChart: (op: AddChartOp) =>
+      changeChart((active) => {
+        const toEmu = toEmuFor(op.fitWidthPx)
+        const added = addChart(active.opened, op.slideIndex, {
+          kind: op.kind === 'barH' ? 'bar' : op.kind,
+          ...(op.kind === 'barH' ? { barDir: 'bar' as const } : {}),
+          ...(op.title ? { title: op.title } : {}),
+          categories: op.categories,
+          series: op.series,
+          offset: { x: toEmu(op.xPx), y: toEmu(op.yPx), cx: toEmu(op.wPx), cy: toEmu(op.hPx) },
+        })
+        if (!added) return null
+        active.fitWidthPx = op.fitWidthPx
+        const slide = rebuild(op.slideIndex)
+        return slide ? { slide, sourceId: added.elementId } : null
+      }),
+    editChart: ({ slideIndex, sourceId, kind, colorScheme, ...patch }: EditChartOp) =>
+      changeChart((active) => {
+        const original = requireSlide(slideIndex)
+        if (!original) return null
+        const index = original.elements.findIndex((el) => el.id === sourceId)
+        // Keep imported charts intact. Only editChartElement's native GenOffice
+        // marker permits rebuilding the chart part from a template.
+        const colors = colorScheme
+          ? (chartSchemes(active.opened).find((s) => s.key === colorScheme)?.colors ??
+            CHART_COLOR_SCHEMES[colorScheme])
+          : undefined
+        if (
+          !editChartElement(active.opened, slideIndex, sourceId, {
+            ...patch,
+            ...(kind ? { kind: kind === 'barH' ? 'bar' : kind } : {}),
+            ...(kind === 'barH' ? { barDir: 'bar' as const } : {}),
+            ...(colors ? { colorScheme: colors } : {}),
+          })
+        )
+          return null
+        const fresh = materializeSlide(active.opened, slideIndex)
+        const slide = rebuild(slideIndex)
+        return slide ? { slide, sourceId: fresh?.elements[index]?.id ?? null } : null
+      }),
     getMediaData: async () => null,
     pickExportDir: async () => null,
     pickExportPdfPath: async () => null,

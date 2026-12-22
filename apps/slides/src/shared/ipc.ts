@@ -756,6 +756,8 @@ export interface AddChartOp {
   kind:
     | 'bar'
     | 'barStacked'
+    | 'bar3D'
+    | 'pie3D'
     | 'barPercentStacked'
     | 'barH'
     | 'line'
@@ -861,6 +863,8 @@ export interface EditChartOp {
   kind?:
     | 'bar'
     | 'barStacked'
+    | 'bar3D'
+    | 'pie3D'
     | 'barPercentStacked'
     | 'barH'
     | 'line'

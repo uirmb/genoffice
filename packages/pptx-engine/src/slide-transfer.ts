@@ -250,7 +250,7 @@ function writeParts(
       const mapped = pathMap.get(absolute)
       return mapped ? `Target="${escapeAttr(relative(targetPath, mapped))}"` : whole
     })
-    archive.entries.set(relsPathFor(targetPath), new Uint8Array(Buffer.from(relsXml)))
+    archive.entries.set(relsPathFor(targetPath), encodeUtf8(relsXml))
   }
 
   ensureContentTypes(archive, contentTypes, pathMap)
@@ -356,12 +356,11 @@ function registerMaster(archive: PackageArchive, masterPath: string): boolean {
   const rid = `rId${maxRid + 1}`
   archive.entries.set(
     presRelsPath,
-    Buffer.from(
+    encodeUtf8(
       presRels.replace(
         '</Relationships>',
         `<Relationship Id="${rid}" Type="${MASTER_REL_TYPE}" Target="${escapeAttr(relative(PRES_PATH, masterPath))}"/></Relationships>`,
       ),
-      'utf8',
     ),
   )
   // sldMasterId ids must be unique and ≥ 2147483648
@@ -370,12 +369,11 @@ function registerMaster(archive: PackageArchive, masterPath: string): boolean {
     maxId = Math.max(maxId, Number(m[1]))
   archive.entries.set(
     PRES_PATH,
-    Buffer.from(
+    encodeUtf8(
       pres.replace(
         '</p:sldMasterIdLst>',
         `<p:sldMasterId id="${maxId + 1}" r:id="${rid}"/></p:sldMasterIdLst>`,
       ),
-      'utf8',
     ),
   )
   return true

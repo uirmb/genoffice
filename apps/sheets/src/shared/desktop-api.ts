@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { PIVOT_SHOW_DATA_AS } from '@genoffice/xlsx-gateway/domain/pivot-value-modes'
 import type { Lang } from '@genoffice/i18n'
 
 import { ADDABLE_SHAPE_TYPES } from './shape-types'
@@ -1621,9 +1622,9 @@ export const workbookPivotDefinitionSchema = z
             name: z.string().max(255),
             field: z.number().int().nonnegative().max(1_000),
             subtotal: z.string().max(32),
-            /// "Show values as" mode (percentages); the parser only carries it over when
-            /// supported.
-            showDataAs: z.enum(['percentOfTotal', 'percentOfRow', 'percentOfCol']).optional(),
+            showDataAs: z.enum(PIVOT_SHOW_DATA_AS).optional(),
+            baseField: z.number().int().nonnegative().optional(),
+            baseItem: z.number().int().nonnegative().optional(),
             /// Calculated-field formula (carried when fld points at a cacheField with a
             /// formula).
             formula: z.string().max(2_048).optional(),

@@ -50,7 +50,8 @@
     "jszip": "^3.10.1",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
-    "zod": "^4.3.6"
+    "zod": "^4.3.6",
+    "@genoffice/xlsx-gateway": "*"
   },
   "devDependencies": {
     "@genoffice/project-store": "*",
