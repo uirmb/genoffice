@@ -6,7 +6,7 @@
 import type { Rect } from '../geometry'
 import { median, rectArea, rectUnion, verticalOverlapRatio } from '../geometry'
 import type { PdfChar } from '../ir'
-import { isCombiningMark } from '../script'
+import { isCombiningMark, isRtlScript } from '../script'
 
 export interface RawLine {
   /** visible chars in order (whitespace kept for the word layer) */
@@ -46,6 +46,31 @@ export function clusterCombiningMarks(chars: readonly PdfChar[]): PdfChar[] {
       continue
     }
     out.push(c)
+  }
+  // Some CJK fonts assign one glyph to both an ideograph and its Kangxi
+  // radical. PDFium can pick the radical when a PDF maps the glyph twice.
+  // Restrict folding to runs adjoining Han/kana in the same text object.
+  // Isolated radicals, radical charts and full-width punctuation stay intact.
+  const radical = (c: PdfChar) => c.code >= 0x2f00 && c.code <= 0x2fd5
+  for (let start = 0; start < out.length; start++) {
+    const first = out[start]!
+    if (!radical(first)) continue
+    const sameText = (other: PdfChar) =>
+      other.textObjId === first.textObjId &&
+      other.fontFamily === first.fontFamily &&
+      Math.abs(other.originY - first.originY) < 0.3 * first.fontSize
+    let end = start + 1
+    while (end < out.length && radical(out[end]!) && sameText(out[end]!)) end++
+    const inProse = (c: PdfChar | undefined) =>
+      c && sameText(c) && (c.script === 'kana' || (c.code >= 0x3400 && c.code <= 0x9fff))
+    if (inProse(out[start - 1]) || inProse(out[end])) {
+      for (let i = start; i < end; i++) {
+        const original = out[i]!
+        const text = original.text.normalize('NFKC')
+        out[i] = { ...original, text, code: text.codePointAt(0)! }
+      }
+    }
+    start = end - 1
   }
   return out
 }
@@ -91,13 +116,39 @@ function onBaseline(open: OpenLine, c: PdfChar): boolean {
   )
 }
 
-function sameLine(open: OpenLine, c: PdfChar): boolean {
+const digit = (ch: PdfChar) => ch.code >= 48 && ch.code <= 57
+function sameLine(open: OpenLine, chars: readonly PdfChar[], index: number): boolean {
+  const c = chars[index]!
   const anchor = open.lastVisible
   if (!anchor) return true
   // super/subscripts sit off the baseline but overlap the line box vertically
   const overlaps =
     open.box !== null && rectArea(c.box) > 0 && verticalOverlapRatio(c.box, open.box) >= 0.5
   if (!onBaseline(open, c) && !overlaps) return false
+  // PDFium can emit an RTL word, then a left-to-right number, then
+  // another RTL word. The origin jumps by the number's width even when
+  // the visible edges are adjacent. Keep the hard break across columns.
+  if (
+    open.box &&
+    ((digit(anchor) && isRtlScript(c.script)) || (isRtlScript(anchor.script) && digit(c)))
+  ) {
+    let right = c.box.x1
+    if (digit(c)) {
+      for (let i = index + 1; i < chars.length; i++) {
+        const next = chars[i]!
+        if (
+          !digit(next) ||
+          !onBaseline(open, next) ||
+          next.box.x0 - right > c.fontSize ||
+          next.box.x1 < right
+        )
+          break
+        right = next.box.x1
+      }
+    }
+    const gap = open.box.x0 - right
+    if (gap >= 0 && gap < Math.max(c.fontSize, anchor.fontSize)) return true
+  }
   // a hard x regression on the same baseline is a new visual line (or column)
   return c.originX >= anchor.originX - X_REGRESSION_EMS * Math.max(c.fontSize, anchor.fontSize, 1)
 }
@@ -116,7 +167,7 @@ export function groupIntoLines(chars: readonly PdfChar[]): RawLine[] {
     open = null
   }
 
-  for (const c of chars) {
+  for (const [index, c] of chars.entries()) {
     if (c.code <= 0) continue
     if (isNewlineCode(c.code)) {
       // PDFium fabricates newlines from x-gap heuristics, and letter-spaced
@@ -133,7 +184,7 @@ export function groupIntoLines(chars: readonly PdfChar[]): RawLine[] {
     if (open) {
       if (isVisible(c)) {
         const generatedHolds = pendingGenerated && !onBaseline(open, c)
-        if (pendingBreak || generatedHolds || !sameLine(open, c)) flush()
+        if (pendingBreak || generatedHolds || !sameLine(open, chars, index)) flush()
       } else if (pendingBreak) {
         flush()
       }

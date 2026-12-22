@@ -122,3 +122,25 @@ describe('hyphen-marker tail (P21 B)', () => {
     expect(lines[1]!.endsWithHyphen).toBe(false)
   })
 })
+
+describe('mixed-script PDF text', () => {
+  it('repairs shared glyphs in prose while preserving standalone radicals and punctuation', () => {
+    const { chars } = mkText('第⼀⾏，⽇本。 ⼀⼆⼈', 72, { y: 700 })
+    const result = clusterCombiningMarks(chars)
+    expect(result.map((c) => c.text).join('')).toBe('第一行，日本。 ⼀⼆⼈')
+    expect(result[1]?.code).toBe('一'.codePointAt(0))
+    expect(chars[1]?.text).toBe('⼀')
+  })
+  it('keeps adjacent Arabic words and a number together but breaks at a column gap', () => {
+    const chars = [
+      mkChar('م', 142),
+      mkChar(' ', 137),
+      mkChar('2', 123, { width: 6 }),
+      mkChar('5', 130, { width: 6 }),
+      mkChar(' ', 118),
+      mkChar('ه', 112),
+      mkChar('2', 20),
+    ]
+    expect(lineTexts(groupIntoLines(chars))).toEqual(['م 25 ه', '2'])
+  })
+})
