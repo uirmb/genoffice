@@ -18,6 +18,7 @@ import type {
   PickImageResult,
 } from '../shared/ipc'
 import { sha256 } from './sha256'
+import { wordHtmlEncoding } from './word-html'
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/gif'] as const
@@ -32,12 +33,15 @@ type VoidHandler = () => void
 const isImport = (file: OfficeFile) => /\.(doc|odt|ott|pdf|html?)$/i.test(file.name)
 async function convertCopy(file: OfficeFile) {
   if (file.bytes.byteLength > 64 * 1024 * 1024) throw new Error('Import exceeds 64 MiB.')
-  const bytes = /\.html?$/i.test(file.name)
-    ? await (await import('./html-import')).htmlToDocx(file.bytes)
-    : await runImportWorker(
-        new Worker(new URL('./import.worker.ts', import.meta.url), { type: 'module' }),
-        file,
-      )
+  // Some exports use .doc for a Word HTML document instead of an OLE2 file.
+  const wordHtml = /\.doc$/i.test(file.name) ? wordHtmlEncoding(file.bytes) : undefined
+  const bytes =
+    wordHtml || /\.html?$/i.test(file.name)
+      ? await (await import('./html-import')).htmlToDocx(file.bytes, wordHtml)
+      : await runImportWorker(
+          new Worker(new URL('./import.worker.ts', import.meta.url), { type: 'module' }),
+          file,
+        )
   return importedCopy(file, bytes, 'docx', DOCX_MIME)
 }
 interface WebDocumentContext {
