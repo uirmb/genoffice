@@ -722,7 +722,9 @@ export function createSheetsWebDesktopController(
     autoRenameWorkbook: async () => ({ renamed: false }),
     exportPdf: async (): Promise<WorkbookExportPdfResult> => ({ canceled: true }),
     closeWorkbook: async (sessionId: string) => {
-      if (activeWorkbook?.sessionId === sessionId) activeWorkbook = null
+      // Save and open already release the previous session before the renderer closes it.
+      if (activeWorkbook?.sessionId !== sessionId) return
+      activeWorkbook = null
       await deleteXlsxSession(sessionId)
     },
     openExternal: async (url: string) => {

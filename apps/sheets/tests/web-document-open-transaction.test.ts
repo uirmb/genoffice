@@ -262,6 +262,39 @@ describe('Sheets Web transactional document open', () => {
     controller.destroy()
   })
 
+  it.each(['save', 'save-as'] as const)(
+    'releases each session once when the renderer closes the previous workbook after %s',
+    async (mode) => {
+      const host = createHost()
+      const controller = await initializeOldWorkbook(host, createBridge())
+      const { desktopApi } = controller
+      xlsxSave.saveWorkbookRequestViaEngine.mockResolvedValueOnce({
+        file: workbook('saved-session', 'old.xlsx'),
+        bytes: buffer(2),
+        touchedEntries: [],
+      })
+      vi.mocked(host.saveDocument).mockImplementationOnce(async ({ file }) => ({
+        ok: true,
+        file: { ...file, version: 5 },
+      }))
+
+      await desktopApi.saveWorkbookEdits({
+        sessionId: 'old-session',
+        mode,
+        edits: [{ sheetId: 'Sheet1', row: 0, column: 0, writeValue: true, value: 42 }],
+      } as never)
+      expect(engine.deleteXlsxSession).toHaveBeenCalledExactlyOnceWith('old-session')
+
+      await desktopApi.closeWorkbook('old-session')
+      expect(engine.deleteXlsxSession).toHaveBeenCalledExactlyOnceWith('old-session')
+
+      await desktopApi.closeWorkbook('saved-session')
+      await desktopApi.closeWorkbook('saved-session')
+      controller.destroy()
+      expect(engine.deleteXlsxSession.mock.calls).toEqual([['old-session'], ['saved-session']])
+    },
+  )
+
   it('keeps a Host-prebound desktop file identity when creating and saving a blank workbook', async () => {
     const host = createHost()
     const bridge = createBridge()
