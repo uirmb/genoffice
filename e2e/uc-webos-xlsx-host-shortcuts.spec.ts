@@ -44,9 +44,9 @@ async function createWorkbookBase64(): Promise<string> {
 </worksheet>`,
   }
   for (const [path, content] of Object.entries(parts)) zip.file(path, content)
-  return Buffer.from(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })).toString(
-    'base64',
-  )
+  return Buffer.from(
+    await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }),
+  ).toString('base64')
 }
 
 test.describe('UC Web OS XLSX Host browser shortcuts', () => {
@@ -69,9 +69,8 @@ test.describe('UC Web OS XLSX Host browser shortcuts', () => {
           return btoa(binary)
         }
         const state = {
-          calls: [] as Array<{ method: string; writeMode?: string; filename?: string }>,
+          calls: [] as Array<{ method: string; baseVersion?: string; suggestedName?: string }>,
           saves: [] as Array<{ filename: string; base64: string }>,
-          lastWriteMode: 'selected' as 'selected' | 'result',
         }
         ;(window as typeof window & { __ucShortcutMock?: typeof state }).__ucShortcutMock = state
 
@@ -84,8 +83,8 @@ test.describe('UC Web OS XLSX Host browser shortcuts', () => {
               const params = message.params || {}
               state.calls.push({
                 method: message.method,
-                ...(params.writeMode ? { writeMode: params.writeMode } : {}),
-                ...(params.filename ? { filename: params.filename } : {}),
+                baseVersion: params.baseVersion,
+                suggestedName: params.suggestedName,
               })
 
               let result: unknown
@@ -104,24 +103,10 @@ test.describe('UC Web OS XLSX Host browser shortcuts', () => {
                     },
                   }
                   break
-                case 'uc.fs.requestSelectedFileAccess':
-                  state.lastWriteMode = params.writeMode
-                  result =
-                    params.writeMode === 'result'
-                      ? {
-                          nodeId: 'node-source',
-                          resultNodeId: 'node-copy',
-                          filename: params.filename,
-                          version: 'copy-v1',
-                        }
-                      : {
-                          nodeId: 'node-source',
-                          filename: params.filename,
-                          version: 'source-v1',
-                        }
-                  break
-                case 'uc.fs.readSelectedFile':
+                case 'uc.fs.readCurrentFile':
                   result = {
+                    nodeId: 'node-source',
+                    version: 'source-v1',
                     blob: new Blob([decodeBase64(sourceBase64)], {
                       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     }),
@@ -130,20 +115,11 @@ test.describe('UC Web OS XLSX Host browser shortcuts', () => {
                       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                   }
                   break
-                case 'uc.fs.pickSaveDestination':
-                  result = { cancelled: false, filename: 'shortcut-copy.xlsx' }
-                  break
-                case 'uc.fs.saveResultFile': {
-                  if (state.lastWriteMode !== 'result') {
-                    throw new Error('Shortcut Save As must use result mode.')
-                  }
+                case 'uc.fs.saveFileAs': {
                   const bytes = new Uint8Array(await (params.blob as Blob).arrayBuffer())
-                  state.saves.push({ filename: params.filename, base64: encodeBase64(bytes) })
-                  result = {
-                    nodeId: 'node-copy',
-                    filename: params.filename,
-                    version: 'copy-v1',
-                  }
+                  const filename = 'shortcut-copy.xlsx'
+                  state.saves.push({ filename, base64: encodeBase64(bytes) })
+                  result = { nodeId: 'node-copy', filename, version: 'copy-v1' }
                   break
                 }
                 default:
@@ -212,12 +188,7 @@ test.describe('UC Web OS XLSX Host browser shortcuts', () => {
     })
     expect(state.calls).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ method: 'uc.fs.pickSaveDestination' }),
-        expect.objectContaining({
-          method: 'uc.fs.requestSelectedFileAccess',
-          writeMode: 'result',
-          filename: 'shortcut-copy.xlsx',
-        }),
+        expect.objectContaining({ method: 'uc.fs.saveFileAs', suggestedName: 'clean-source.xlsx' }),
       ]),
     )
     expect(state.saves[0]?.filename).toBe('shortcut-copy.xlsx')

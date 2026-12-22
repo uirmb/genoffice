@@ -990,6 +990,8 @@ export interface SlidesApi {
   onHostEditorModeChanged?: (handler: (mode: 'view' | 'edit') => void) => () => void
   /** Web Host dirty-state mirror. */
   reportDirtyChange?: (dirty: boolean) => void
+  /** Web controller edits and host saves also change dirty state outside React. */
+  onDirtyChanged?: (handler: (dirty: boolean) => void) => () => void
   openPptx: (fitWidthPx: number) => Promise<OpenResult | null>
   openPptxPath: (path: string, fitWidthPx: number) => Promise<OpenResult | null>
   consumePendingOpen: (fitWidthPx: number) => Promise<OpenResult | null>

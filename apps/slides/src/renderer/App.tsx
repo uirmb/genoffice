@@ -611,6 +611,8 @@ export function App() {
     }
   }, [hostEditorMode, viewMode])
 
+  useEffect(() => window.slidesApi.onDirtyChanged?.(setDirty), [])
+
   useEffect(() => {
     window.slidesApi.reportDirtyChange?.(dirty)
   }, [dirty])
