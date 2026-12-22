@@ -1,4 +1,5 @@
 import JSZip from 'jszip'
+import { assertZipInflatesWithinLimits } from '@genoffice/zip-gate'
 import { parseChartPartXml } from './chart'
 import { findInkRuns, stripInkRuns } from './ink'
 import { computeListMarkers, type ListItemRef } from './list-markers'
@@ -123,6 +124,7 @@ export interface ParseExtras {
 export async function parseDocx(bytes: Uint8Array): Promise<ParsedDoc & { extras: ParseExtras }> {
   const zip = await JSZip.loadAsync(bytes)
   assertZipWithinLimits(zip)
+  await assertZipInflatesWithinLimits(bytes)
   const docFile = zip.file('word/document.xml')
   if (!docFile) throw new Error('not a docx: missing word/document.xml')
   const documentXml = await docFile.async('string')

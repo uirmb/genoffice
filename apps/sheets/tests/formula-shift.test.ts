@@ -3,14 +3,30 @@ import { describe, expect, it } from 'vitest'
 import { shiftFormulaRefs } from '../src/domain/formula-shift'
 import type { StructuralOperation } from '../src/domain/workbook-dsl'
 
-const insertRows = (row: number, count = 1): StructuralOperation =>
-  ({ op: 'insert_rows', sheetId: 's1', row, count })
-const deleteRows = (row: number, count = 1): StructuralOperation =>
-  ({ op: 'delete_rows', sheetId: 's1', row, count })
-const insertCols = (column: string, count = 1): StructuralOperation =>
-  ({ op: 'insert_cols', sheetId: 's1', column, count })
-const deleteCols = (column: string, count = 1): StructuralOperation =>
-  ({ op: 'delete_cols', sheetId: 's1', column, count })
+const insertRows = (row: number, count = 1): StructuralOperation => ({
+  op: 'insert_rows',
+  sheetId: 's1',
+  row,
+  count,
+})
+const deleteRows = (row: number, count = 1): StructuralOperation => ({
+  op: 'delete_rows',
+  sheetId: 's1',
+  row,
+  count,
+})
+const insertCols = (column: string, count = 1): StructuralOperation => ({
+  op: 'insert_cols',
+  sheetId: 's1',
+  column,
+  count,
+})
+const deleteCols = (column: string, count = 1): StructuralOperation => ({
+  op: 'delete_cols',
+  sheetId: 's1',
+  column,
+  count,
+})
 
 function shift(formula: string, op: StructuralOperation, sameSheet = true, opSheetName = 'Sheet1') {
   return shiftFormulaRefs(formula, op, sameSheet, opSheetName)
@@ -83,8 +99,9 @@ describe('shiftFormulaRefs: what must NOT be rewritten', () => {
 
 describe('shiftFormulaRefs: sheet prefixes', () => {
   it('rewrites prefixed refs that target the op sheet', () => {
-    expect(shift("=Sheet1!B5+'Sheet1'!C5", insertRows(3), false).formula)
-      .toBe("=Sheet1!B6+'Sheet1'!C6")
+    expect(shift("=Sheet1!B5+'Sheet1'!C5", insertRows(3), false).formula).toBe(
+      "=Sheet1!B6+'Sheet1'!C6",
+    )
   })
 
   it('leaves prefixed refs to other sheets alone', () => {
@@ -101,4 +118,13 @@ describe('shiftFormulaRefs: add_sheet is a no-op', () => {
     const result = shift('=A1', { op: 'add_sheet', name: 'New' })
     expect(result.changed).toBe(false)
   })
+})
+
+it('matches the full Unicode sheet name and preserves table headings and defined names', () => {
+  expect(shift('=明细Data!B2+Data!B2+B2', insertRows(2), false, '明细Data').formula).toBe(
+    '=明细Data!B3+Data!B2+B2',
+  )
+  expect(shift('=税率A1+A1金额+SUM(销售[Q1])+A1+"A1"', insertRows(1)).formula).toBe(
+    '=税率A1+A1金额+SUM(销售[Q1])+A2+"A1"',
+  )
 })

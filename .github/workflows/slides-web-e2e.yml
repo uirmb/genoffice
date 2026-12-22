@@ -2,7 +2,7 @@ name: Slides Web E2E
 
 on:
   pull_request:
-    branches: [main, agent/web-office-foundation]
+    branches: [main, agent/web-office-foundation, web/develop]
   workflow_dispatch:
 
 permissions:

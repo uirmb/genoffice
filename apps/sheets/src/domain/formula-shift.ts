@@ -1,3 +1,4 @@
+import { REWRITE_SKIP_RE } from './formula-segments'
 import { columnIndex, columnLabel } from './cell-address'
 import type { StructuralOperation } from './workbook-dsl'
 
@@ -73,11 +74,11 @@ function clampRefPart(part: RefPart, spec: ShiftSpec, side: 'start' | 'end'): Re
   return spec.axis === 'row' ? { ...part, row: clamped } : { ...part, col: clamped }
 }
 
-// sheet prefix (optional) + first ref + optional ":second ref". Boundaries:
-// not preceded by [A-Za-z0-9_.$] (protects LOG10, names) and the ref itself
-// must not be followed by a letter/digit/( (protects ABC1DEF, functions).
+// Match unquoted Unicode sheet names as in the save path (FORMULA_REFERENCE_PATTERN).
+// Guard both ends against matching part of a defined name. Keep column letters
+// explicitly ASCII: /iu would also match the Kelvin sign as K.
 const REF_RE =
-  /(?<![A-Za-z0-9_.$!])(?:(?:'([^']+)'|([A-Za-z0-9_.]+))!)?(\$?)([A-Z]{1,3})(\$?)([0-9]{1,7})(?::(\$?)([A-Z]{1,3})(\$?)([0-9]{1,7}))?(?![A-Za-z0-9(])/g
+  /(?<![\p{L}\p{N}_.\\$!])(?:(?:'((?:[^']|'')+)'|([\p{L}\p{N}_.]+))!)?(\$?)([A-Za-z]{1,3})(\$?)([0-9]{1,7})(?::(\$?)([A-Za-z]{1,3})(\$?)([0-9]{1,7}))?(?![\p{L}\p{N}_.\\(!])/gu
 
 export interface FormulaShiftResult {
   readonly formula: string
@@ -102,14 +103,14 @@ export function shiftFormulaRefs(
   let changed = false
   let hasRefError = false
 
-  // Split on string literals so refs inside "..." are never rewritten.
-  const segments = formula.split(/("(?:[^"]|"")*")/)
+  const segments = formula.split(REWRITE_SKIP_RE)
   const rewritten = segments.map((segment, index) => {
     if (index % 2 === 1) return segment
     return segment.replace(
       REF_RE,
       (match, quoted, bare, aAbsC, aCol, aAbsR, aRow, bAbsC, bCol, bAbsR, bRow) => {
-        const prefixSheet = (quoted ?? bare) as string | undefined
+        const prefixSheet =
+          (quoted as string | undefined)?.replaceAll("''", "'") ?? (bare as string | undefined)
         const applies =
           prefixSheet === undefined ? formulaSheetMatchesOp : prefixSheet === opSheetName
         if (!applies) return match
@@ -118,7 +119,7 @@ export function shiftFormulaRefs(
           prefixSheet === undefined ? '' : `${quoted !== undefined ? `'${quoted}'` : bare}!`
         const first: RefPart = {
           colAbs: aAbsC as string,
-          col: columnIndex(aCol as string),
+          col: columnIndex((aCol as string).toUpperCase()),
           rowAbs: aAbsR as string,
           row: Number(aRow) - 1,
         }
@@ -136,7 +137,7 @@ export function shiftFormulaRefs(
 
         const second: RefPart = {
           colAbs: bAbsC as string,
-          col: columnIndex(bCol as string),
+          col: columnIndex((bCol as string).toUpperCase()),
           rowAbs: bAbsR as string,
           row: Number(bRow) - 1,
         }

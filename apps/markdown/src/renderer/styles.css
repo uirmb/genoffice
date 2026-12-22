@@ -182,6 +182,7 @@ body {
 
 .doc-editor th,
 .doc-editor td {
+  overflow-wrap: anywhere;
   border: 1px solid #d0d5db;
   padding: 5px 10px;
 }

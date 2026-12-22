@@ -26,8 +26,9 @@ pre code { background: none; padding: 0; font-size: 0.85em; line-height: 1.6; }
 hr { border: none; border-top: 2px solid #e4e7eb; margin: 1.6em 0; }
 a { color: #0a69da; }
 img { max-width: 100%; height: auto; }
-table { border-collapse: collapse; margin: 0.8em 0; break-inside: avoid; }
-th, td { border: 1px solid #d0d5db; padding: 5px 10px; }
+table { border-collapse: collapse; margin: 0.8em 0; max-width: 100%; }
+tr { break-inside: avoid; }
+th, td { border: 1px solid #d0d5db; padding: 5px 10px; overflow-wrap: anywhere; }
 th { background: #f6f8fa; font-weight: 600; }
 ul[data-type='taskList'] { list-style: none; padding-left: 0.4em; }
 ul[data-type='taskList'] li { display: flex; gap: 8px; }

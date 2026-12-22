@@ -1,3 +1,4 @@
+import { REWRITE_SKIP_RE } from '../domain/formula-segments'
 /// Structural row/column transforms for worksheet XML. Operations replay in
 /// order; each rewrites row/cell addresses, same-sheet formula references,
 /// merges, and range-scoped features (hyperlinks, autoFilter, data
@@ -992,13 +993,13 @@ function moveRefRange(ref: string, shift: Shift, axis: Axis): string | null {
 // range, or whole-row range. The leading guard keeps defined-name characters
 // from being misread as references.
 export const FORMULA_REFERENCE_PATTERN = new RegExp(
-  "(^|[^A-Za-z0-9_.$'!:])" +
-    "(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?" +
+  "(^|[^\\p{L}\\p{N}_.$'!:])" +
+    "(?:('(?:[^']|'')+'|[\\p{L}_][\\p{L}\\p{N}_.]*)!)?" +
     '(\\$?[A-Z]{1,3}\\$?[0-9]+(?::\\$?[A-Z]{1,3}\\$?[0-9]+)?' +
     '|\\$?[A-Z]{1,3}:\\$?[A-Z]{1,3}' +
     '|\\$?[0-9]+:\\$?[0-9]+)' +
-    '(?![0-9A-Za-z_(])',
-  'g',
+    '(?![0-9\\p{L}_(])',
+  'gu',
 )
 
 /// Shifts A1 references in a formula, preserving `$` markers and other
@@ -1013,16 +1014,14 @@ export function shiftFormulaText(
   axis: Axis,
   qualifiedOnly = false,
 ): string {
-  // Formula string literals use "" escaping, so splitting on `"` leaves
-  // literal content in the odd-indexed segments.
   return formula
-    .split('"')
+    .split(REWRITE_SKIP_RE)
     .map((segment, index) =>
       index % 2 === 1
         ? segment
         : shiftFormulaSegment(segment, sheetName, shift, axis, qualifiedOnly),
     )
-    .join('"')
+    .join('')
 }
 
 function shiftFormulaSegment(
