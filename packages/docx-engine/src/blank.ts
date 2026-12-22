@@ -59,10 +59,100 @@ const stylesXml = (eastAsiaFont?: string): string =>
   headingStyle(6, 22) +
   '<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/>' +
   '<w:pPr><w:ind w:left="720"/><w:contextualSpacing/></w:pPr></w:style>' +
+  '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="80" w:line="240" w:lineRule="auto"/><w:contextualSpacing/></w:pPr><w:rPr><w:spacing w:val="-10"/><w:kern w:val="28"/><w:sz w:val="56"/><w:szCs w:val="56"/></w:rPr></w:style>' +
+  '<w:style w:type="character" w:styleId="Strong"><w:name w:val="Strong"/><w:rPr><w:b/><w:bCs/></w:rPr></w:style>' +
   '<w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/>' +
   '<w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>' +
   Array.from({ length: 9 }, (_, i) => tocStyle(i + 1)).join('') +
   '</w:styles>'
+
+/** name -> style id and kind for every style the blank template defines: a
+    legacy document's built-in style of the same name maps onto it instead of
+    being emitted beside it (two styles under one name is a Word repair). */
+export const BLANK_STYLES_BY_NAME: ReadonlyMap<
+  string,
+  { id: string; kind: 'paragraph' | 'character' }
+> = new Map(
+  [
+    ...stylesXml().matchAll(
+      /<w:style w:type="(\w+)"[^>]*w:styleId="([^"]+)"><w:name w:val="([^"]+)"/g,
+    ),
+  ].map((m) => {
+    const kind = m[1] === 'character' ? ('character' as const) : ('paragraph' as const)
+    return [m[3]!, { id: m[2]!, kind }] as const
+  }),
+)
+
+/** the boolean toggles the template's own rPr / pPr can carry, per layer */
+const BLANK_RUN_TOGGLES = [
+  'w:b',
+  'w:bCs',
+  'w:i',
+  'w:iCs',
+  'w:strike',
+  'w:caps',
+  'w:smallCaps',
+  'w:vanish',
+] as const
+const BLANK_PARAGRAPH_TOGGLES = [
+  'w:keepNext',
+  'w:keepLines',
+  'w:widowControl',
+  'w:contextualSpacing',
+] as const
+
+/** is the tag present in this XML fragment switched on (no explicit off)? */
+const blankToggleOn = (xml: string, tag: string): boolean => {
+  const m = new RegExp(`<${tag.replace(':', '\\:')}((?:\\s[^>]*)?)/>`).exec(xml)
+  if (!m) return false
+  return !/w:val="(?:0|false|off)"/.test(m[1] ?? '')
+}
+
+export interface BlankStyleToggles {
+  /** rPr toggles the template chain turns ON (w:b, w:i, …) */
+  run: readonly string[]
+  /** pPr toggles the template chain turns ON (w:keepNext, w:contextualSpacing, …) */
+  paragraph: readonly string[]
+}
+
+/** styleId -> the toggles the template style chain turns ON. A legacy document
+    whose style maps onto a template style inherits these silently once it
+    carries the template's w:styleId — so a property its own chain leaves
+    silent must be stated explicitly off instead (a plain-heading document
+    mapped onto the bold template headings would otherwise come out bold). */
+export const BLANK_STYLE_ON_TOGGLES_BY_ID: ReadonlyMap<string, BlankStyleToggles> = (() => {
+  const own = new Map<string, { basedOn?: string; run: string[]; paragraph: string[] }>()
+  for (const m of stylesXml().matchAll(
+    /<w:style [^>]*w:styleId="([^"]+)"[^>]*>([\s\S]*?)<\/w:style>/g,
+  )) {
+    const id = m[1]!
+    const body = m[2] ?? ''
+    const rPr = /<w:rPr>([\s\S]*?)<\/w:rPr>/.exec(body)?.[1] ?? ''
+    const pPr = /<w:pPr>([\s\S]*?)<\/w:pPr>/.exec(body)?.[1] ?? ''
+    own.set(id, {
+      basedOn: /<w:basedOn w:val="([^"]+)"/.exec(body)?.[1],
+      run: BLANK_RUN_TOGGLES.filter((tag) => blankToggleOn(rPr, tag)),
+      paragraph: BLANK_PARAGRAPH_TOGGLES.filter((tag) => blankToggleOn(pPr, tag)),
+    })
+  }
+  const folded = new Map<string, BlankStyleToggles>()
+  const fold = (id: string, seen = new Set<string>()): BlankStyleToggles => {
+    const cached = folded.get(id)
+    if (cached) return cached
+    const def = own.get(id)
+    if (!def || seen.has(id)) return { run: [], paragraph: [] }
+    seen.add(id)
+    const base = def.basedOn ? fold(def.basedOn, seen) : { run: [], paragraph: [] }
+    const toggles: BlankStyleToggles = {
+      run: [...new Set([...base.run, ...def.run])],
+      paragraph: [...new Set([...base.paragraph, ...def.paragraph])],
+    }
+    folded.set(id, toggles)
+    return toggles
+  }
+  for (const id of own.keys()) fold(id)
+  return folded
+})()
 
 function bulletLevels(): string {
   let xml = ''
@@ -141,6 +231,9 @@ export const BLANK_NUMBERING_XML =
 const NUMBERING_XML = BLANK_NUMBERING_XML
 
 export interface BlankDocxOptions {
+  spacingDefault?: { after: number; line: number }
+  widowControlDefault?: boolean
+  fontDefault?: { name: string; halfPoints: number }
   /**
    * docDefaults East Asian font (w:eastAsia); pick per UI language so e.g.
    * Japanese/Korean users don't start with a Simplified-Chinese face.
@@ -180,7 +273,28 @@ export async function buildBlankDocx(options?: BlankDocxOptions): Promise<Uint8A
       '</Relationships>',
   )
 
-  zip.file('word/styles.xml', stylesXml(options?.eastAsiaFont))
+  let styles = stylesXml(options?.eastAsiaFont)
+  const font = options?.fontDefault
+  if (font) {
+    const name = font.name
+      .replaceAll('&', '&amp;')
+      .replaceAll('"', '&quot;')
+      .replaceAll('<', '&lt;')
+    styles = styles.replace(/<w:docDefaults>.*?<\/w:docDefaults>/, (s) =>
+      s.replaceAll('w:val="22"', `w:val="${font.halfPoints}"`).replaceAll('Calibri', () => name),
+    )
+  }
+  if (options?.spacingDefault)
+    styles = styles.replace(
+      'w:after="120" w:line="276"',
+      `w:after="${options.spacingDefault.after}" w:line="${options.spacingDefault.line}"`,
+    )
+  if (options?.widowControlDefault !== undefined)
+    styles = styles.replace(
+      '<w:spacing ',
+      `<w:widowControl w:val="${Number(options.widowControlDefault)}"/><w:spacing `,
+    )
+  zip.file('word/styles.xml', styles)
   zip.file('word/numbering.xml', NUMBERING_XML)
 
   const sectPr =

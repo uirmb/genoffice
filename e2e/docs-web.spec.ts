@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises'
+import { PDFDocument } from 'pdf-lib'
+import { odfFixture, openImport, saveImport } from './import-fixtures'
 import { createReadStream } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test } from '@playwright/test'
@@ -120,4 +123,47 @@ test.describe('Docs Web', () => {
     expect(text).toContain(editedText)
     expect(text).toContain(saveAsText)
   })
+})
+
+test.describe('Docs Web imports', () => {
+  test.skip(!docsWebUrl, 'Docs Web browser CI only')
+  for (const extension of ['doc', 'odt', 'pdf', 'html']) {
+    test(`imports .${extension} and saves a separate DOCX`, async ({ page }) => {
+      await page.goto(docsWebUrl!)
+      const editor = page.locator('.ProseMirror').first()
+      await expect(editor).toBeVisible({ timeout: 30000 })
+      let bytes: Buffer
+      let marker = 'OpenDocument sample'
+      if (extension === 'doc') {
+        bytes = await readFile(resolve('packages/doc2docx/tests/fixtures/text-basic.doc'))
+        marker = 'Legacy DOC text extraction'
+      } else if (extension === 'pdf') {
+        const pdf = await PDFDocument.create()
+        marker = 'Portable'
+        pdf.addPage().drawText('Portable PDF sample', { x: 80, y: 600 })
+        bytes = Buffer.from(await pdf.save())
+      } else if (extension === 'html') {
+        bytes = Buffer.from(
+          '<h1>OpenDocument sample</h1><p><b>Bold</b></p><script>document.title="Injected"</script><img src="/unexpected-import-resource">',
+        )
+      } else bytes = await odfFixture('text')
+      const requests: string[] = []
+      page.on('request', (req) => {
+        if (req.url().includes('unexpected-import-resource')) requests.push(req.url())
+      })
+      await openImport(page, 'report.' + extension, bytes)
+      await expect(editor).toContainText(marker, { timeout: 30000 })
+      await expect(editor).not.toContainText('Injected')
+      expect(requests).toEqual([])
+      const result = await parseDocx(
+        new Uint8Array(await readFile(await saveImport(page, 'report.docx'))),
+      )
+      expect(
+        result.blocks
+          .flatMap((b) => b.runs ?? [])
+          .map((r) => r.text)
+          .join(''),
+      ).toContain(marker)
+    })
+  }
 })

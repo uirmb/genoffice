@@ -80,6 +80,7 @@ export type SaveBlock = (
     }
   /** a new inline image; bytes become word/media/... + relationship */
   | { kind: 'image'; image: NewImage }
+  | { kind: 'images'; images: NewImage[] }
   /** a new embedded chart; data becomes word/charts/chartN.xml + relationship */
   | { kind: 'chart'; chart: NewChart; extentPx?: { w: number; h: number } }
 ) & {
@@ -465,8 +466,18 @@ export async function saveDocx(
     const eeX = Math.max(0, Math.round((bw - cx) / 2))
     const eeY = Math.max(0, Math.round((bh - cy) / 2))
     const docPrId = 9000 + imageSeq
-    const pPr =
-      image.align && image.align !== 'left' ? `<w:pPr><w:jc w:val="${image.align}"/></w:pPr>` : ''
+    const ps = image.paraSpacing
+    const spacingAttrs: string[] = []
+    if (ps?.beforeTwips && ps.beforeTwips > 0)
+      spacingAttrs.push(`w:before="${Math.round(ps.beforeTwips)}"`)
+    if (ps?.afterTwips !== undefined && ps.afterTwips >= 0)
+      spacingAttrs.push(`w:after="${Math.round(ps.afterTwips)}"`)
+    if (ps?.lineTwips && ps.lineRule)
+      spacingAttrs.push(`w:line="${Math.round(ps.lineTwips)}"`, `w:lineRule="${ps.lineRule}"`)
+    // schema order inside pPr: w:spacing before w:jc
+    const spacing = spacingAttrs.length > 0 ? `<w:spacing ${spacingAttrs.join(' ')}/>` : ''
+    const jc = image.align && image.align !== 'left' ? `<w:jc w:val="${image.align}"/>` : ''
+    const pPr = spacing || jc ? `<w:pPr>${spacing}${jc}</w:pPr>` : ''
     const xml =
       `<w:p>${pPr}<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">` +
       `<wp:extent cx="${cx}" cy="${cy}"/>` +
@@ -480,7 +491,9 @@ export async function saveDocx(
       `<pic:spPr><a:xfrm${rot ? ` rot="${rot * 60000}"` : ''}${image.flipH ? ' flipH="1"' : ''}${image.flipV ? ' flipV="1"' : ''}><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>` +
       '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>' +
       '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
-    return image.wrap ? applyImageWrap(xml, image.wrap) : xml
+    return image.wrap
+      ? applyImageWrap(xml, image.wrap, image.posOffsetEmu, undefined, image.zOrder)
+      : xml
   }
 
   // ---- new embedded charts: chart part + workbook + relationship + drawing paragraph ----
@@ -915,6 +928,11 @@ export async function saveDocx(
       if (fb.replaceImage) xml = retargetImageBlip(xml, embedImageMedia(fb.replaceImage))
     } else if (fb.kind === 'chart') {
       xml = await embedChart(fb.chart, fb.extentPx)
+    } else if (fb.kind === 'images') {
+      const [first, ...rest] = fb.images.map(embedImage)
+      xml = first
+        ? first.slice(0, -6) + rest.map((x) => x.slice(x.indexOf('<w:r>'), -6)).join('') + '</w:p>'
+        : '<w:p/>'
     } else {
       xml = embedImage(fb.image)
     }

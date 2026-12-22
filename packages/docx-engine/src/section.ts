@@ -75,6 +75,10 @@ export function sectionSettingsFromXml(xml: string): SectionSettings {
     footerDist: intAttr(pgMar, 'w:footer', 720),
     ...(vAlignOf(xml) ? { vAlign: vAlignOf(xml) } : {}),
     pageBorder: hasVisiblePageBorder(xml),
+    ...(/<w:bidi\s*\/>/.test(xml) ? { bidi: true } : {}),
+    ...(/<w:cols\b[^>]*w:equalWidth="0"/.test(xml)
+      ? { colWidths: [...xml.matchAll(/<w:col\b[^>]*w:w="(\d+)"/g)].map((m) => Number(m[1])) }
+      : {}),
     columns: intAttr(/<w:cols[^>]*\/?>/.exec(xml)?.[0] ?? '', 'w:num', 1),
     colSpace: intAttr(/<w:cols[^>]*\/?>/.exec(xml)?.[0] ?? '', 'w:space', 720),
     ...(docGrid ? { docGrid } : {}),
@@ -250,6 +254,23 @@ export function applySectionSettings(sectPrXml: string, settings: SectionSetting
     if (anchor) xml = xml.replace(anchor[0], `${anchor[0]}${cols}`)
     else xml = xml.replace(/<\/w:sectPr>/, `${cols}</w:sectPr>`)
   }
+  if (settings.columns > 1 && settings.colSpace !== undefined)
+    xml = xml.replace(/<w:cols\b[^>]*>/, (tag) =>
+      tag
+        .replace(/ w:space="\d+"/, '')
+        .replace('<w:cols', `<w:cols w:space="${settings.colSpace}"`),
+    )
+  if (settings.colWidths?.length === settings.columns) {
+    const columns = settings.colWidths
+      .map((w) => `<w:col w:w="${w}" w:space="${settings.colSpace ?? 0}"/>`)
+      .join('')
+    xml = xml.replace(
+      /<w:cols[^>]*\/>|<w:cols[^>]*>[\s\S]*?<\/w:cols>/,
+      `<w:cols${numAttr} w:space="${settings.colSpace ?? 0}" w:equalWidth="0">${columns}</w:cols>`,
+    )
+  }
+  if (settings.bidi && !xml.includes('<w:bidi'))
+    xml = xml.replace('</w:sectPr>', '<w:bidi/></w:sectPr>')
   return xml
 }
 

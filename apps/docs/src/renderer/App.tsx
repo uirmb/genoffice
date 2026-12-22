@@ -892,7 +892,11 @@ export function App() {
   }, [editor, loadFile])
 
   const openFile = useCallback(async () => {
-    await loadFile(await window.desktop.openDocx())
+    try {
+      await loadFile(await window.desktop.openDocx())
+    } catch (error) {
+      setStatus(t('appOpenFailed', { error: String(error) }))
+    }
   }, [loadFile])
 
   /** new document from the built-in blank template (AI can then generate into it) */

@@ -151,8 +151,9 @@ const WRAP_ELEMENT_RE =
 export function applyImageWrap(
   xml: string,
   wrap: ImageWrap | null,
-  posOffset?: { x: number; y: number },
+  posOffset?: { x: number; y: number; relativeTo?: 'page' | 'margin' },
   marginAlign?: { h: 'left' | 'center' | 'right'; v: 'top' | 'center' | 'bottom' },
+  zOrder = 0,
 ): string {
   const hasAnchor = /<wp:anchor[\s>]/.test(xml)
   // Original wrapTight/wrapThrough bytes (including wp:wrapPolygon) — reused as a whole
@@ -182,8 +183,8 @@ export function applyImageWrap(
   if (posOffset !== undefined) {
     position =
       '<wp:simplePos x="0" y="0"/>' +
-      `<wp:positionH relativeFrom="column"><wp:posOffset>${Math.round(posOffset.x)}</wp:posOffset></wp:positionH>` +
-      `<wp:positionV relativeFrom="paragraph"><wp:posOffset>${Math.round(posOffset.y)}</wp:posOffset></wp:positionV>`
+      `<wp:positionH relativeFrom="${posOffset.relativeTo ?? 'column'}"><wp:posOffset>${Math.round(posOffset.x)}</wp:posOffset></wp:positionH>` +
+      `<wp:positionV relativeFrom="${posOffset.relativeTo ?? 'paragraph'}"><wp:posOffset>${Math.round(posOffset.y)}</wp:posOffset></wp:positionV>`
   } else if (marginAlign !== undefined) {
     position =
       '<wp:simplePos x="0" y="0"/>' +
@@ -211,7 +212,7 @@ export function applyImageWrap(
           : '<wp:wrapNone/>'
   const anchorOpen =
     `<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0"` +
-    ` relativeHeight="251658240" behindDoc="${behind}" locked="0" layoutInCell="1" allowOverlap="1">`
+    ` relativeHeight="${251658240 + zOrder}" behindDoc="${behind}" locked="0" layoutInCell="1" allowOverlap="1">`
   if (hasAnchor) {
     out = out.replace(/<wp:anchor[^>]*>/, anchorOpen)
   } else {
@@ -938,13 +939,20 @@ interface PPrChild {
 function formatPPrChildren(format: ParaFormat | undefined): PPrChild[] {
   if (!format) return []
   const out: PPrChild[] = []
+  for (const key of ['keepNext', 'keepLines', 'widowControl', 'contextualSpacing'] as const) {
+    const value = format[key]
+    if (value !== undefined)
+      out.push({ name: 'w:' + key, xml: value ? `<w:${key}/>` : `<w:${key} w:val="0"/>` })
+  }
   if (format.pageBreakBefore) out.push({ name: 'w:pageBreakBefore', xml: '<w:pageBreakBefore/>' })
   if (format.borders) {
     const line = (side: string, ch: 't' | 'b' | 'l' | 'r') => {
       const declared = format.borderLines?.[ch]
-      const sz = declared?.szPt ? Math.max(1, Math.round(declared.szPt * 8)) : 4
-      const color = declared?.color ? escapeXmlAttr(declared.color) : 'auto'
-      return `<w:${side} w:val="single" w:sz="${sz}" w:space="1" w:color="${color}"/>`
+      const sz = declared?.szPt
+        ? Math.max(1, Math.round(declared.szPt * 8))
+        : (format.borderStyle?.szEighths ?? 4)
+      const color = escapeXmlAttr(declared?.color ?? format.borderStyle?.color ?? 'auto')
+      return `<w:${side} w:val="single" w:sz="${sz}" w:space="${declared?.spacePt ?? format.borderStyle?.spacePt ?? 1}" w:color="${color}"/>`
     }
     const sides: string[] = []
     // schema order inside pBdr: top, left, bottom, right
@@ -983,6 +991,7 @@ function formatPPrChildren(format: ParaFormat | undefined): PPrChild[] {
     out.push({ name: 'w:spacing', xml: `<w:spacing ${spacingAttrs.join(' ')}/>` })
   }
   const indAttrs: string[] = []
+  if (format.charIndents) indAttrs.push(`w:firstLineChars="${format.charIndents.firstLine}"`)
   if (format.indentLeft && format.indentLeft > 0)
     indAttrs.push(`w:left="${Math.round(format.indentLeft)}"`)
   if (format.indentRight && format.indentRight > 0)
@@ -1008,6 +1017,13 @@ function formatPPrChildren(format: ParaFormat | undefined): PPrChild[] {
       })
       .join('')
     out.push({ name: 'w:tabs', xml: `<w:tabs>${tabXml}</w:tabs>` })
+  }
+  if (format.frame) {
+    const { xTwips, yTwips, wTwips } = format.frame
+    out.push({
+      name: 'w:framePr',
+      xml: `<w:framePr w:w="${wTwips}" w:wrap="none" w:vAnchor="page" w:hAnchor="page" w:x="${xTwips}" w:y="${yTwips}"/>`,
+    })
   }
   if (format.dropCap) {
     const { type, lines } = format.dropCap
@@ -1570,7 +1586,10 @@ export function generateTableModelXml(model: TableModel, originalTableXml?: stri
       ? model.colWidthsTwips.map((value) => Math.max(1, Math.round(value)))
       : percentages.map((value) => Math.max(1, Math.round((value / totalPct) * 9360)))
   const totalWidth = widths.reduce((sum, value) => sum + value, 0)
-  const border = (name: string) => `<w:${name} w:val="single" w:sz="4" w:space="0" w:color="auto"/>`
+  const border = (name: string) => {
+    const b = model.borders?.[name as keyof NonNullable<TableModel['borders']>]
+    return `<w:${name} w:val="${escapeXmlAttr(b?.style ?? 'single')}" w:sz="${b?.szEighths ?? 4}" w:space="0" w:color="${escapeXmlAttr(b?.color ?? 'auto')}"/>`
+  }
   const borders =
     '<w:tblBorders>' +
     ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(border).join('') +
@@ -1612,6 +1631,25 @@ export function generateTableModelXml(model: TableModel, originalTableXml?: stri
     originalTblPr ??
     `<w:tblPr><w:tblW w:w="${totalWidth}" w:type="dxa"/>${borders}` +
       '<w:tblLayout w:type="fixed"/></w:tblPr>'
+  if (!originalTblPr && model.floatPos)
+    tblPr = tblPr.replace(
+      '<w:tblPr>',
+      `<w:tblPr><w:tblpPr w:vertAnchor="page" w:horzAnchor="page" w:tblpX="${model.floatPos.xTwips}" w:tblpY="${model.floatPos.yTwips}"/><w:tblOverlap w:val="overlap"/>`,
+    )
+  if (!originalTblPr && model.indentTwips)
+    tblPr = tblPr.replace(
+      /<w:tblW[^>]*\/>/,
+      `$&<w:tblInd w:w="${model.indentTwips}" w:type="dxa"/>`,
+    )
+  if (!originalTblPr && model.cellMarTwips) {
+    const margins = (['top', 'left', 'bottom', 'right'] as const)
+      .map((side) => {
+        const value = model.cellMarTwips?.[side]
+        return value == null ? '' : `<w:${side} w:w="${value}" w:type="dxa"/>`
+      })
+      .join('')
+    tblPr = tblPr.replace('</w:tblPr>', `<w:tblCellMar>${margins}</w:tblCellMar></w:tblPr>`)
+  }
   // Table style reference: '' = remove, non-empty = replace/insert (tblStyle is the
   // first tblPr child)
   if (model.tblStyleId !== undefined) {
@@ -1833,14 +1871,14 @@ function runsXml(runs: Run[], allocate: ((href: string) => string) | null): stri
         const tooltip = group[0]?.link?.tooltip
         const tipAttr = tooltip ? ` w:tooltip="${escapeXmlAttr(tooltip)}"` : ''
         if (href.startsWith('#')) {
-          const inner = group.map((r) => runFragmentXml(r, true)).join('')
+          const inner = group.map((r) => runFragmentXml(r, !r.link?.plain)).join('')
           parts.push(
             `<w:hyperlink w:anchor="${escapeXmlAttr(href.slice(1))}"${tipAttr}>${inner}</w:hyperlink>`,
           )
         } else {
           const finalRId = rId ?? allocate?.(href)
           if (finalRId) {
-            const inner = group.map((r) => runFragmentXml(r, true)).join('')
+            const inner = group.map((r) => runFragmentXml(r, !r.link?.plain)).join('')
             parts.push(
               `<w:hyperlink r:id="${escapeXmlAttr(finalRId)}"${tipAttr}>${inner}</w:hyperlink>`,
             )
@@ -2068,10 +2106,15 @@ function rawBool(xml: string | undefined): boolean {
 
 /** rFonts built from the model alone (no original element to preserve).
  * Latin-only keeps eastAsia empty; a lone primary font fills every slot (legacy behavior). */
-function freshRFontsXml(font: string | undefined, fontAscii: string | undefined): string {
+function freshRFontsXml(
+  font: string | undefined,
+  fontAscii: string | undefined,
+  cs?: string,
+  explicitSlots = false,
+): string {
   const a = escapeXmlAttr(fontAscii ?? font ?? '')
   const ea = font ? ` w:eastAsia="${escapeXmlAttr(font)}"` : ''
-  return `<w:rFonts w:ascii="${a}"${ea} w:hAnsi="${a}" w:cs="${a}"/>`
+  return `<w:rFonts w:ascii="${a}"${ea} w:hAnsi="${a}"${explicitSlots && !cs ? '' : ` w:cs="${cs ? escapeXmlAttr(cs) : a}"`}/>`
 }
 
 /**
@@ -2138,11 +2181,41 @@ function modelRPrChildren(run: Run, insideLink: boolean): PPrChild[] {
   if (insideLink) out.push({ name: 'w:rStyle', xml: '<w:rStyle w:val="Hyperlink"/>' })
   else if (run.styleId)
     out.push({ name: 'w:rStyle', xml: `<w:rStyle w:val="${escapeXmlAttr(run.styleId)}"/>` })
-  if (run.font || run.fontAscii) {
-    out.push({ name: 'w:rFonts', xml: freshRFontsXml(run.font, run.fontAscii) })
+  if (run.font || run.fontAscii || run.fontCs || run.eastAsiaFont) {
+    out.push({
+      name: 'w:rFonts',
+      xml: freshRFontsXml(
+        run.eastAsiaFont ?? run.font,
+        run.fontAscii ?? run.font,
+        run.fontCs,
+        !!run.eastAsiaFont,
+      ),
+    })
+  }
+  if (run.rtl) out.push({ name: 'w:rtl', xml: '<w:rtl/>' })
+  if (run.vanishOwn !== undefined)
+    out.push({ name: 'w:vanish', xml: run.vanishOwn ? '<w:vanish/>' : '<w:vanish w:val="0"/>' })
+  if (run.caps === 'all' || run.capsOff)
+    out.push({ name: 'w:caps', xml: run.capsOff ? '<w:caps w:val="0"/>' : '<w:caps/>' })
+  if (run.caps === 'small' || run.capsOff)
+    out.push({
+      name: 'w:smallCaps',
+      xml: run.capsOff ? '<w:smallCaps w:val="0"/>' : '<w:smallCaps/>',
+    })
+  for (const [name, value] of [
+    ['w:spacing', run.charSpacingTwips],
+    ['w:w', run.charScalePct],
+    ['w:kern', run.kernHalfPoints],
+    ['w:position', run.positionHalfPoints],
+  ] as const) {
+    if (value !== undefined) out.push({ name, xml: `<${name} w:val="${value}"/>` })
   }
   // the Cs twins carry the same flag for complex-script text; without them clicking Bold
   // on Arabic or Hebrew changes nothing on screen, which is what Word writes too
+  if (run.bold === false && !run.rawRPr)
+    out.push({ name: 'w:b', xml: '<w:b w:val="0"/>' }, { name: 'w:bCs', xml: '<w:bCs w:val="0"/>' })
+  if (run.italic === false && !run.rawRPr)
+    out.push({ name: 'w:i', xml: '<w:i w:val="0"/>' }, { name: 'w:iCs', xml: '<w:iCs w:val="0"/>' })
   if (run.bold) {
     out.push({ name: 'w:b', xml: '<w:b/>' }, { name: 'w:bCs', xml: '<w:bCs/>' })
   }
@@ -2201,7 +2274,7 @@ export function mergeRPrModel(rawRPr: string, run: Run, insideLink: boolean): st
   for (const g of RUN_MANAGED_GROUPS) freshByGroup.set(g.key, [])
   for (const f of fresh) {
     const g = RUN_MANAGED_GROUPS.find((grp) => grp.tags.includes(f.name))!
-    freshByGroup.get(g.key)!.push(f)
+    if (g) freshByGroup.get(g.key)!.push(f)
   }
   const groupEqual = (key: string): boolean => {
     switch (key) {
@@ -2582,4 +2655,175 @@ function generateRunXml(run: Run, insideLink: boolean): string {
   }
   flush()
   return `<w:r>${rPr}${segments.join('')}</w:r>`
+}
+
+export interface TextboxContentParagraph {
+  runs: Run[]
+  format?: ParaFormat
+}
+
+export interface AnchoredTextboxOptions {
+  /**
+   * 'paragraph': the box rides its holder paragraph through the flow (card
+   * regions); 'page': absolute page coordinates (newsletter regions).
+   */
+  anchor: 'paragraph' | 'page'
+  /**
+   * EMU offsets. paragraph anchor: x from the text column, y from the holder
+   * paragraph; page anchor: both from the page edges.
+   */
+  xEmu: number
+  yEmu: number
+  widthEmu: number
+  heightEmu: number
+  paragraphs: TextboxContentParagraph[]
+  /** wp:docPr id / name suffix (caller must keep unique) */
+  id?: number
+  /** solid interior fill (RRGGBB); omitted = transparent */
+  fillHex?: string
+  /** border color (RRGGBB); omitted = no outline */
+  borderHex?: string
+  /** text insets in EMU; omitted = Word defaults (91440 horizontal / 45720 vertical) */
+  insetsEmu?: { l: number; t: number; r: number; b: number }
+  /** corner radius in EMU; maps to a:prstGeom roundRect with the matching adj */
+  cornerRadiusEmu?: number
+  /** written as relativeHeight base + zOrder (P16 z discipline) */
+  zOrder?: number
+  behindDoc?: boolean
+  /** default: paragraph anchor wraps topAndBottom, page anchor wraps none */
+  wrap?: 'topAndBottom' | 'none'
+  /** exact line height (twips) for the holder <w:p>, so the anchor row adds no visible height */
+  holderLineTwips?: number
+  /** spacing-before (twips) on the holder <w:p> — the region's slot in the caller's spacing chain */
+  holderSpacingBeforeTwips?: number
+  /** page-break-before on the holder <w:p> (region starts its page) */
+  holderPageBreakBefore?: boolean
+}
+
+/**
+ * Build a <w:p> holding a floating WPS text box whose content is real,
+ * editable w:p paragraphs (P20 region container). Unlike
+ * buildTextboxParagraphXml (cursor-position UI insert), this variant takes
+ * explicit geometry, fill, insets and z-order — pdf2docx uses it to rebuild
+ * measured card/column regions.
+ */
+export function buildAnchoredTextboxParagraphXml(opts: AnchoredTextboxOptions): string {
+  const id = opts.id ?? 1
+  const { xEmu, yEmu, widthEmu, heightEmu } = opts
+
+  const contentParaXml = (p: TextboxContentParagraph): string => {
+    const children = formatPPrChildren(p.format)
+    children.sort((a, b) => PPR_CHILD_ORDER.indexOf(a.name) - PPR_CHILD_ORDER.indexOf(b.name))
+    const pPr = children.length > 0 ? `<w:pPr>${children.map((c) => c.xml).join('')}</w:pPr>` : ''
+    return `<w:p>${pPr}${inlineRunsXml(p.runs)}</w:p>`
+  }
+  const txbxContent = `<w:txbxContent>${opts.paragraphs.map(contentParaXml).join('')}</w:txbxContent>`
+
+  // roundRect radius = adj / 100000 * min(cx, cy); clamp to the spec's half-side max
+  const geom = opts.cornerRadiusEmu
+    ? `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${Math.min(
+        50000,
+        Math.max(
+          0,
+          Math.round((opts.cornerRadiusEmu / Math.max(1, Math.min(widthEmu, heightEmu))) * 100000),
+        ),
+      )}"/></a:avLst></a:prstGeom>`
+    : `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`
+  const fill = opts.fillHex
+    ? `<a:solidFill><a:srgbClr val="${escapeXmlAttr(opts.fillHex)}"/></a:solidFill>`
+    : `<a:noFill/>`
+  const line = opts.borderHex
+    ? `<a:ln><a:solidFill><a:srgbClr val="${escapeXmlAttr(opts.borderHex)}"/></a:solidFill></a:ln>`
+    : `<a:ln><a:noFill/></a:ln>`
+  const spPr =
+    `<wps:spPr>` +
+    `<a:xfrm><a:off x="0" y="0"/><a:ext cx="${widthEmu}" cy="${heightEmu}"/></a:xfrm>` +
+    geom +
+    fill +
+    line +
+    `</wps:spPr>`
+
+  const ins = opts.insetsEmu ?? { l: 91440, t: 45720, r: 91440, b: 45720 }
+  // fixed box: a:noAutofit keeps overflowing content from growing the region
+  const bodyPr =
+    `<wps:bodyPr wrap="square" lIns="${Math.round(ins.l)}" tIns="${Math.round(ins.t)}" ` +
+    `rIns="${Math.round(ins.r)}" bIns="${Math.round(ins.b)}" anchor="t"><a:noAutofit/></wps:bodyPr>`
+
+  const wsp =
+    `<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">` +
+    `<wps:cNvSpPr txBox="1"/>` +
+    spPr +
+    `<wps:txbx>${txbxContent}</wps:txbx>` +
+    bodyPr +
+    `</wps:wsp>`
+
+  const graphic =
+    `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
+    `<a:graphicData xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ` +
+    `uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">${wsp}</a:graphicData>` +
+    `</a:graphic>`
+
+  const relFrom = opts.anchor === 'page' ? 'page' : undefined
+  const posH =
+    `<wp:positionH relativeFrom="${relFrom ?? 'column'}">` +
+    `<wp:posOffset>${Math.round(xEmu)}</wp:posOffset></wp:positionH>`
+  const posV =
+    `<wp:positionV relativeFrom="${relFrom ?? 'paragraph'}">` +
+    `<wp:posOffset>${Math.round(yEmu)}</wp:posOffset></wp:positionV>`
+  const wrapMode = opts.wrap ?? (opts.anchor === 'page' ? 'none' : 'topAndBottom')
+  const wrapEl = wrapMode === 'topAndBottom' ? '<wp:wrapTopAndBottom/>' : '<wp:wrapNone/>'
+
+  const anchor =
+    `<wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ` +
+    `distT="0" distB="0" distL="0" distR="0" simplePos="0" ` +
+    `relativeHeight="${251658240 + (opts.zOrder ?? 0)}" behindDoc="${opts.behindDoc ? 1 : 0}" ` +
+    `locked="0" layoutInCell="1" allowOverlap="1">` +
+    `<wp:simplePos x="0" y="0"/>` +
+    posH +
+    posV +
+    `<wp:extent cx="${widthEmu}" cy="${heightEmu}"/>` +
+    `<wp:effectExtent l="0" t="0" r="0" b="0"/>` +
+    wrapEl +
+    `<wp:docPr id="${id}" name="Region ${id}"/>` +
+    graphic +
+    `</wp:anchor>`
+
+  // Requires="wps" must resolve at the AlternateContent scope, or Word
+  // reports the whole file as unreadable content
+  const mcNs =
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" ' +
+    'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"'
+  const vmlTag = opts.cornerRadiusEmu ? 'v:roundrect' : 'v:rect'
+  const vmlFill = opts.fillHex
+    ? ` fillcolor="#${escapeXmlAttr(opts.fillHex)}" filled="t"`
+    : ' filled="f"'
+  const vmlRect =
+    `<${vmlTag} xmlns:v="urn:schemas-microsoft-com:vml" ` +
+    `style="position:absolute;margin-left:${xEmu / EMU_PER_PT}pt;margin-top:${yEmu / EMU_PER_PT}pt;` +
+    `width:${widthEmu / EMU_PER_PT}pt;height:${heightEmu / EMU_PER_PT}pt"${vmlFill} stroked="f">` +
+    `<v:textbox>${txbxContent}</v:textbox>` +
+    `</${vmlTag}>`
+
+  const alternateContent =
+    `<mc:AlternateContent ${mcNs}>` +
+    `<mc:Choice Requires="wps"><w:drawing>${anchor}</w:drawing></mc:Choice>` +
+    `<mc:Fallback><w:pict>${vmlRect}</w:pict></mc:Fallback>` +
+    `</mc:AlternateContent>`
+
+  const holderSpacing =
+    opts.holderLineTwips !== undefined || opts.holderSpacingBeforeTwips !== undefined
+      ? `<w:spacing` +
+        (opts.holderSpacingBeforeTwips
+          ? ` w:before="${Math.round(opts.holderSpacingBeforeTwips)}"`
+          : '') +
+        ` w:after="0"` +
+        (opts.holderLineTwips !== undefined
+          ? ` w:line="${Math.round(opts.holderLineTwips)}" w:lineRule="exact"`
+          : '') +
+        `/>`
+      : ''
+  const holderBreak = opts.holderPageBreakBefore ? '<w:pageBreakBefore/>' : ''
+  const holderPPr =
+    holderSpacing || holderBreak ? `<w:pPr>${holderBreak}${holderSpacing}</w:pPr>` : ''
+  return `<w:p>${holderPPr}<w:r>${alternateContent}</w:r></w:p>`
 }

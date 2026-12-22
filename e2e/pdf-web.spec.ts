@@ -1,3 +1,4 @@
+import { writeVsdx } from '@genoffice/vsdx-reader'
 import { expect, test } from '@playwright/test'
 import { PDFDocument, StandardFonts } from 'pdf-lib'
 
@@ -72,4 +73,54 @@ test('embedded PDF Web opens, searches, and transactionally replaces PDFs', asyn
   await expect(officeFrame.getByText('viewer-replacement.pdf')).toBeVisible()
   await expect(page.locator('#file-name')).toHaveText('viewer-replacement.pdf')
   await expect(page.locator('#host-state')).toHaveText('opened')
+})
+
+test('previews Visio without changing the source name or exposing Save', async ({ page }) => {
+  const bytes = await writeVsdx([
+    {
+      name: 'Flow',
+      width: 600,
+      height: 400,
+      items: [
+        {
+          key: 'box',
+          box: { x: 10, y: 10, width: 120, height: 60 },
+          fill: '#335599',
+          paths: [
+            {
+              filled: true,
+              stroked: false,
+              segments: [['M', 10, 10], ['L', 130, 10], ['L', 130, 70], ['L', 10, 70], ['Z']],
+            },
+          ],
+        },
+      ],
+    },
+  ])
+  await page.goto(PDF_WEB_URL)
+  const chooser = page.waitForEvent('filechooser')
+  await page.getByRole('button', { name: '打开 PDF' }).click()
+  await (
+    await chooser
+  ).setFiles({
+    name: 'flow.vsdx',
+    mimeType: 'application/vnd.ms-visio.drawing',
+    buffer: Buffer.from(bytes),
+  })
+  await expect(page.locator('.pdf-web-page')).toHaveCount(1)
+  await expect(page.getByText('flow.vsdx')).toBeVisible()
+  await expect(page.getByRole('button', { name: /保存|另存为/ })).toHaveCount(0)
+  await expect
+    .poll(() =>
+      page
+        .locator('.pdf-web-page canvas')
+        .first()
+        .evaluate((canvas: HTMLCanvasElement) => {
+          const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data
+          return data.some(
+            (v, i) => i % 4 === 0 && v === 51 && data[i + 1] === 85 && data[i + 2] === 153,
+          )
+        }),
+    )
+    .toBe(true)
 })

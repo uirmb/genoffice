@@ -824,3 +824,39 @@ export function createEmbeddedOfficeRuntime(
     },
   }
 }
+
+// An import is a new document. Never spread the source descriptor here: a
+// nodeId, revision or parent from the picker could bind a save to the original.
+export function importedCopy(
+  source: OfficeFile,
+  bytes: Uint8Array,
+  extension: 'docx' | 'pptx',
+  mimeType: string,
+): OfficeFile {
+  return {
+    id: createOfficeRequestId('new'),
+    name: source.name.replace(/\.[^.]+$/, '') + '.' + extension,
+    mimeType,
+    size: bytes.byteLength,
+    version: null,
+    transport: 'buffer',
+    bytes: new Uint8Array(bytes).buffer,
+  }
+}
+
+export function runImportWorker(worker: Worker, file: OfficeFile): Promise<Uint8Array> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return new Promise<Uint8Array>((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Import timed out.')), 90000)
+    worker.onerror = (event) => reject(new Error(event.message || 'Import failed.'))
+    worker.onmessage = ({ data }: MessageEvent<Uint8Array | string>) => {
+      if (typeof data === 'string') reject(new Error(data))
+      else resolve(data)
+    }
+    const bytes = file.bytes.slice(0)
+    worker.postMessage({ name: file.name, bytes }, [bytes])
+  }).finally(() => {
+    clearTimeout(timer)
+    worker.terminate()
+  })
+}
