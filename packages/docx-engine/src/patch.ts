@@ -1,10 +1,17 @@
 import JSZip from 'jszip'
-import { applyImageWrap, generateParagraphXml, inlineRunsXml, splitXmlChildren } from './generate'
+import {
+  applyImageWrap,
+  generateParagraphXml,
+  inlineRunsXml,
+  mergePPrFormat,
+  splitXmlChildren,
+} from './generate'
 import {
   NOTE_CONTENT_TYPE,
   NOTE_PART_PATH,
   NOTE_REL_TYPE,
   buildNotesXml,
+  rootAttributes,
   type NoteKind,
 } from './notes'
 import {
@@ -1261,9 +1268,9 @@ function headerFooterPartXml(
     let pageEmitted = !hf.pageNumber
     content = hf.paras
       .map((para) => {
-        const jc = para.align
-          ? `<w:pPr><w:jc w:val="${para.align === 'justify' ? 'both' : para.align}"/></w:pPr>`
-          : ''
+        // the parsed format, not just w:jc: hand-building it here dropped w:bidi and wrote
+        // the visual align back as the logical one, flipping RTL headers to LTR
+        const pPr = mergePPrFormat('<w:pPr/>', para)
         let runs = ''
         for (const run of para.runs) {
           if (run.text.includes(TOTAL_PAGES_MARK) || (!pageEmitted && run.text.includes('#'))) {
@@ -1284,7 +1291,7 @@ function headerFooterPartXml(
             runs += inlineRunsXml([run])
           }
         }
-        return `<w:p>${jc}${runs}</w:p>`
+        return `<w:p>${pPr}${runs}</w:p>`
       })
       .join('')
     if (!pageEmitted) content += `<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${pageField}</w:p>`
@@ -1353,6 +1360,10 @@ function headerFooterPartXml(
  * their original bytes (rich formatting/multiple paragraphs/inline hyperlinks are
  * preserved); only new or edited comments fall back to a plain-text rebuild.
  */
+const COMMENTS_NS =
+  'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
+  'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+
 function buildCommentsXml(comments: CommentInfo[], originalXml: string | null): string {
   const originals = new Map<string, { text: string; xml: string }>()
   if (originalXml) {
@@ -1387,12 +1398,8 @@ function buildCommentsXml(comments: CommentInfo[], originalXml: string | null): 
       return `<w:comment ${attrs}>${paras}</w:comment>`
     })
     .join('')
-  return (
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
-    '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"' +
-    ' xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">' +
-    `${body}</w:comments>`
-  )
+  const ns = rootAttributes(originalXml, 'w:comments', COMMENTS_NS)
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:comments ${ns}>${body}</w:comments>`
 }
 
 /** word/commentsExtended.xml: one commentEx per comment (reply parent-child + resolved flag) */
@@ -1479,7 +1486,17 @@ function applyEvenAndOddHeaders(xml: string, on: boolean): string {
 
 /** Set, replace or remove <w:background> (must be the first child of w:document). */
 function applyPageColor(documentXml: string, color: string | null): string {
-  let xml = documentXml.replace(/<w:background[^>]*\/>/, '')
+  // Both spellings are valid OOXML: the background is written self-closing
+  // (<w:background w:color="..."/>) or as an element pair carrying a VML fill
+  // (<w:background ...><v:background .../></w:background>). Removing only the
+  // self-closing form left the paired copy behind, so a save emitted two
+  // w:background children; CT_Document admits one and Word then reports the
+  // file as corrupt. Strip the pair whole, VML child included, and re-emit the
+  // canonical self-closing form, for the same reason stripElement() does.
+  let xml = documentXml.replace(
+    /<w:background[^>]*\/>|<w:background[^>]*>[\s\S]*?<\/w:background>/g,
+    '',
+  )
   if (color) {
     xml = xml.replace(/(<w:document[^>]*>)/, `$1<w:background w:color="${escapeXmlAttr(color)}"/>`)
   }

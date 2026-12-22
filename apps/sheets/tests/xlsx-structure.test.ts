@@ -981,3 +981,13 @@ describe('applyStructuralOps row moves', () => {
     expect(() => shiftTablePart(table, [move(1, 2, 5)])).toThrow(/header row/)
   })
 })
+
+it('keeps Unicode sheet references consistent on save', () => {
+  const move = { boundary: 0, delta: 1, deleted: null }
+  expect(shiftFormulaText('明细Data!B2+Data!B2+B2', '明细Data', move, 'row', true)).toBe(
+    '明细Data!B3+Data!B2+B2',
+  )
+  expect(shiftFormulaText('税率A1+A1金额+SUM(销售[Q1])+A1+"A1"', '明细', move, 'row')).toBe(
+    '税率A1+A1金额+SUM(销售[Q1])+A2+"A1"',
+  )
+})

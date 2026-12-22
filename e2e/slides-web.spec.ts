@@ -244,6 +244,6 @@ test.describe('Slides Web', () => {
     const exitModal = frame.locator('.modal-backdrop')
     await expect(exitModal).toBeVisible()
     await exitModal.locator('.modal-actions button').nth(1).click()
-    await expect(page.locator('#host-state')).toHaveText('close requested')
+    await expect(page.locator('#host-state')).toHaveText('close approved (file-menu)')
   })
 })

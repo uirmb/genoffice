@@ -217,6 +217,7 @@ export function createSlidesWebController(
   let pendingHostCloseRequest: { requestId: string; reason: 'window-close' } | null = null
 
   const languageHandlers = new Set<(lang: Lang) => void>()
+  const dirtyHandlers = new Set<(dirty: boolean) => void>()
   const modeHandlers = new Set<(mode: 'view' | 'edit') => void>()
   const menuHandlers = new Set<(command: MenuCommand) => void>()
   const openedHandlers = new Set<(result: OpenResult) => void>()
@@ -226,6 +227,7 @@ export function createSlidesWebController(
   const setDirtyState = (next: boolean) => {
     if (dirty === next) return
     dirty = next
+    for (const handler of dirtyHandlers) handler(next)
     host.setDirty(next)
   }
 
@@ -495,6 +497,10 @@ export function createSlidesWebController(
     onHostEditorModeChanged: (handler: (next: 'view' | 'edit') => void) => {
       modeHandlers.add(handler)
       return () => modeHandlers.delete(handler)
+    },
+    onDirtyChanged: (handler: (dirty: boolean) => void) => {
+      dirtyHandlers.add(handler)
+      return () => dirtyHandlers.delete(handler)
     },
     reportDirtyChange: (next: boolean) => setDirtyState(next),
     openPptx: (fitWidthPx: number) => openSelected(fitWidthPx),
@@ -1252,6 +1258,7 @@ export function createSlidesWebController(
       initialOpenResolve = null
       languageHandlers.clear()
       modeHandlers.clear()
+      dirtyHandlers.clear()
       menuHandlers.clear()
       openedHandlers.clear()
       renamedHandlers.clear()

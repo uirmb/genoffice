@@ -2,7 +2,7 @@ name: Docs Web E2E
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, web/develop]
   workflow_dispatch:
 
 permissions:

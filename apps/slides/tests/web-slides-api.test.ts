@@ -363,3 +363,16 @@ describe('Slides Web host adapter', () => {
     controller.destroy()
   })
 })
+
+it('publishes dirty transitions once and unsubscribes the ribbon listener', () => {
+  const { controller } = createHarness()
+  const changes = vi.fn()
+  const stop = controller.slidesApi.onDirtyChanged!(changes)
+  controller.slidesApi.reportDirtyChange!(true)
+  controller.slidesApi.reportDirtyChange!(true)
+  controller.slidesApi.reportDirtyChange!(false)
+  stop()
+  controller.slidesApi.reportDirtyChange!(true)
+  expect(changes.mock.calls).toEqual([[true], [false]])
+  controller.destroy()
+})

@@ -7,6 +7,7 @@
  * This module only handles reading and metadata.
  */
 import JSZip from 'jszip'
+import { assertZipInflatesWithinLimits } from '@genoffice/zip-gate'
 import { XMLParser } from 'fast-xml-parser'
 import type { SlideSize } from './types'
 import { decodeUtf8, sha256Hex } from './bytes'
@@ -35,6 +36,7 @@ export class PackageArchive {
 
   static async open(bytes: Uint8Array): Promise<PackageArchive> {
     const originalHash = await sha256Hex(bytes)
+    await assertZipInflatesWithinLimits(bytes)
     const zip = await JSZip.loadAsync(bytes)
     const entries = new Map<string, Uint8Array>()
     const names = Object.keys(zip.files)

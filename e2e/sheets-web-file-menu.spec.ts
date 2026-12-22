@@ -87,7 +87,7 @@ async function installCloseMessageRecorder(page: Page): Promise<void> {
         requestId?: string
         payload?: { reason?: string }
       }
-      if (message?.type !== 'office:close-request' && message?.type !== 'office:close-cancelled') {
+      if (message?.type !== 'office:close-approved' && message?.type !== 'office:close-cancelled') {
         return
       }
       target.__sheetsCloseMessages?.push({
@@ -118,7 +118,7 @@ async function sendWindowCloseRequest(page: Page, requestId: string): Promise<vo
 
 async function expectCloseMessage(
   page: Page,
-  type: 'office:close-request' | 'office:close-cancelled',
+  type: 'office:close-approved' | 'office:close-cancelled',
   requestId: string,
   reason: string,
 ): Promise<void> {
@@ -238,7 +238,9 @@ test.describe('Sheets Web deployable File menu', () => {
       .locator('.file-exit-dialog')
       .getByRole('button', { name: '放弃更改并退出' })
       .click()
-    await expect(page.locator('#host-state')).toContainText('close requested', { timeout: 10_000 })
+    await expect(page.locator('#host-state')).toHaveText('close approved (file-menu)', {
+      timeout: 10_000,
+    })
   })
 
   test('saves dirty workbook before granting File Exit', async ({ page }) => {
@@ -254,7 +256,9 @@ test.describe('Sheets Web deployable File menu', () => {
 
     await expect(editor.locator('.ribbon-tabs .qa-btn').first()).toBeDisabled({ timeout: 20_000 })
     await expect(page.locator('#dirty-state')).toHaveText('clean', { timeout: 20_000 })
-    await expect(page.locator('#host-state')).toContainText('close requested', { timeout: 20_000 })
+    await expect(page.locator('#host-state')).toHaveText('close approved (file-menu)', {
+      timeout: 20_000,
+    })
   })
 
   test('returns the same requestId for a clean Host window close', async ({ page }) => {
@@ -262,8 +266,10 @@ test.describe('Sheets Web deployable File menu', () => {
     await installCloseMessageRecorder(page)
 
     await sendWindowCloseRequest(page, 'close-clean-1')
-    await expectCloseMessage(page, 'office:close-request', 'close-clean-1', 'window-close')
-    await expect(page.locator('#host-state')).toContainText('close requested', { timeout: 10_000 })
+    await expectCloseMessage(page, 'office:close-approved', 'close-clean-1', 'window-close')
+    await expect(page.locator('#host-state')).toHaveText('close approved (window-close)', {
+      timeout: 10_000,
+    })
   })
 
   test('cancels one dirty Host close transaction and ignores duplicate requests', async ({
@@ -300,7 +306,7 @@ test.describe('Sheets Web deployable File menu', () => {
     await sendWindowCloseRequest(page, 'close-dirty-2')
     await expect(dialog).toBeVisible()
     await dialog.getByRole('button', { name: '放弃更改并退出' }).click()
-    await expectCloseMessage(page, 'office:close-request', 'close-dirty-2', 'window-close')
+    await expectCloseMessage(page, 'office:close-approved', 'close-dirty-2', 'window-close')
   })
 
   test('saves dirty workbook before granting a correlated Host window close', async ({ page }) => {
@@ -315,6 +321,6 @@ test.describe('Sheets Web deployable File menu', () => {
     await dialog.getByRole('button', { name: '保存并退出' }).click()
 
     await expect(page.locator('#dirty-state')).toHaveText('clean', { timeout: 20_000 })
-    await expectCloseMessage(page, 'office:close-request', 'close-save-1', 'window-close')
+    await expectCloseMessage(page, 'office:close-approved', 'close-save-1', 'window-close')
   })
 })
