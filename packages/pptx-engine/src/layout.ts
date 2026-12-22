@@ -259,7 +259,7 @@ export function prepareInsertSlideWithLayout(
   const relEntry = `<Relationship Id="${newRid}" Type="${SLIDE_REL_TYPE}" Target="${newPath.slice('ppt/'.length)}"/>`
   archive.entries.set(
     presRelsPath,
-    Buffer.from(presRels.replace('</Relationships>', `${relEntry}</Relationships>`)),
+    encodeUtf8(presRels.replace('</Relationships>', `${relEntry}</Relationships>`)),
   )
 
   let maxSldId = 255

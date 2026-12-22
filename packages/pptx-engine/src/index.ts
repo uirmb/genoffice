@@ -1938,7 +1938,7 @@ export function ensureTableStylePart(
     const rel = `<Relationship Id="rId${maxRid + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles" Target="tableStyles.xml"/>`
     archive.entries.set(
       presRelsPath,
-      Buffer.from(presRels.replace('</Relationships>', rel + '</Relationships>')),
+      encodeUtf8(presRels.replace('</Relationships>', rel + '</Relationships>')),
     )
   }
 }

@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import type { OfficeHostApi, SaveDocumentInput } from '@genoffice/office-host-api'
 import { OFFICE_PROTOCOL_VERSION, type HostToEditorMessage } from '@genoffice/office-protocol'
 import type { EditorIframeBridge } from '@genoffice/web-runtime'
-import { createBlankPptx } from '@genoffice/pptx-engine'
+import { createBlankPptx, openPptx } from '@genoffice/pptx-engine'
 import { createSlidesWebController } from '../src/web/slides-api'
 
 const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
@@ -83,6 +83,50 @@ function createHarness() {
 }
 
 describe('Slides Web host adapter', () => {
+  it('round-trips 3D chart edits through the host and blocks changes in view mode', async () => {
+    const { controller, host, saveDocument, emit } = createHarness()
+    const api = controller.slidesApi
+    await api.newBlank(960)
+    const op = {
+      slideIndex: 0,
+      kind: 'bar3D' as const,
+      categories: ['A', 'B'],
+      series: [{ name: 'Sales', values: [2, 3] }],
+      xPx: 10,
+      yPx: 20,
+      wPx: 480,
+      hPx: 320,
+      fitWidthPx: 960,
+    }
+    const added = await api.addChart(op)
+    expect(added?.slide.nodes.find((n) => n.type === 'chart')).toMatchObject({
+      styleInfo: { kind: 'bar3D' },
+    })
+    expect(host.setDirty).toHaveBeenCalledWith(true)
+    const change = {
+      slideIndex: 0,
+      sourceId: added!.sourceId,
+      kind: 'pie3D' as const,
+      series: [{ name: 'Sales', values: [5, 4] }],
+      colorScheme: 'colorful',
+    }
+    const edited = await api.editChart(change)
+    expect(edited?.slide.nodes.find((n) => n.type === 'chart')).toMatchObject({
+      styleInfo: { kind: 'pie3D' },
+    })
+    expect(await api.getChartData(0, edited!.sourceId!)).toMatchObject({ series: change.series })
+    expect((await api.save()).ok).toBe(true)
+    const reopened = await openPptx(new Uint8Array(saveDocument.mock.calls[0]![0].bytes))
+    const chart = reopened.deck.slides[0]!.elements.find((el) => el.type === 'chart')
+    expect(chart).toMatchObject({
+      chart: { kind: 'pie', pseudo3D: true, series: [{ values: [5, 4] }] },
+    })
+    emit({ protocol: OFFICE_PROTOCOL_VERSION, type: 'office:set-mode', payload: { mode: 'view' } })
+    expect(await api.addChart(op)).toBeNull()
+    expect(await api.editChart({ ...change, sourceId: edited!.sourceId! })).toBeNull()
+    controller.destroy()
+  })
+
   it('starts an App Center blank deck, persists it as a new document, and switches mode/locale live', async () => {
     const { controller, host, saveDocument, send, emit } = createHarness()
 

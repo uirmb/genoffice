@@ -127,6 +127,38 @@ test.describe('Slides Web', () => {
     expect(unexpectedDownloads).toEqual([])
   })
 
+  test('inserts a 3D column chart from the ribbon and saves it through the host', async ({
+    page,
+  }) => {
+    test.skip(!hostUrl, 'SLIDES_WEB_HOST_E2E_URL is required for the iframe host flow')
+    await page.goto(hostUrl!)
+    const frame = await slidesFrame(page)
+    await expect
+      .poll(async () => JSON.parse(await slideJson(frame)).length, { timeout: 30000 })
+      .toBe(1)
+    await frame
+      .locator('.ribbon-tab')
+      .filter({ hasText: /^插入$/ })
+      .click()
+    await frame
+      .locator('button.rb-big')
+      .filter({ hasText: /^图表$/ })
+      .click()
+    await frame.locator('.rb-menu button').filter({ hasText: '三维簇状柱形图' }).click()
+    await expect(page.locator('#dirty-state')).toHaveText('dirty')
+    await expect.poll(() => slideJson(frame)).toContain('"kind":"bar3D"')
+    page.once('dialog', (dialog) => dialog.accept('chart.pptx'))
+    await page.locator('#save-button').click()
+    await expect(page.locator('#host-state')).toHaveText('saved', { timeout: 30000 })
+    await expect(page.locator('#dirty-state')).toHaveText('clean')
+    const download = page.waitForEvent('download')
+    await page.locator('#download-button').click()
+    const deck = await openPptx(new Uint8Array(await readFile(await (await download).path())))
+    expect(deck.deck.slides[0]!.elements.find((el) => el.type === 'chart')).toMatchObject({
+      chart: { kind: 'bar', pseudo3D: true },
+    })
+  })
+
   test('creates, opens, edits, saves, versions, exports, switches mode/locale, and exits through the iframe host', async ({
     page,
   }) => {
