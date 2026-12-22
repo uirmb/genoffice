@@ -1,3 +1,4 @@
+import { importedCopy, runImportWorker } from '@genoffice/web-runtime'
 import { normalizeLang, type Lang } from '@genoffice/i18n'
 import type {
   OfficeFile,
@@ -75,7 +76,17 @@ const IMAGE_MIMES = [
   'image/svg+xml',
 ] as const
 
+const isImport = (file: OfficeFile) => /\.(ppt|odp|otp)$/i.test(file.name)
+async function convertCopy(file: OfficeFile) {
+  if (file.bytes.byteLength > 64 * 1024 * 1024) throw new Error('Import exceeds 64 MiB.')
+  const bytes = await runImportWorker(
+    new Worker(new URL('./import.worker.ts', import.meta.url), { type: 'module' }),
+    file,
+  )
+  return importedCopy(file, bytes, 'pptx', PPTX_MIME)
+}
 interface WebSession {
+  imported?: boolean
   opened: OpenedPptx
   fitWidthPx: number
   undoStack: Uint8Array[]
@@ -256,6 +267,7 @@ export function createSlidesWebController(
   const openResult = (): OpenResult | null => {
     if (!session) return null
     return {
+      ...(session.imported && mode === 'edit' ? { importedCopy: true } : {}),
       path: currentFile ? virtualPath(currentFile) : '',
       slides: buildAllSlides(session.opened, session.fitWidthPx),
       size: { ...session.opened.deck.size },
@@ -266,9 +278,11 @@ export function createSlidesWebController(
     bytes: ArrayBuffer,
     fitWidthPx: number,
     file: OfficeFileDescriptor | null,
+    imported = false,
   ): Promise<OpenResult> => {
     const opened = await openPptx(new Uint8Array(bytes))
     session = {
+      imported,
       opened,
       fitWidthPx,
       undoStack: [],
@@ -277,20 +291,37 @@ export function createSlidesWebController(
     }
     currentFile = file ? { ...file, size: bytes.byteLength } : null
     lastFitWidthPx = fitWidthPx
-    setDirtyState(false)
+    setDirtyState(imported && mode === 'edit')
     host.setTitle(currentFile?.name ?? 'Untitled Presentation')
     return openResult()!
   }
 
-  const openOfficeFile = async (file: OfficeFile, fitWidthPx: number): Promise<OpenResult> =>
-    replaceOpenedFromBytes(file.bytes.slice(0), fitWidthPx, officeDescriptor(file, PPTX_MIME))
+  const openOfficeFile = async (file: OfficeFile, fitWidthPx: number): Promise<OpenResult> => {
+    const imported = isImport(file)
+    const target = imported ? await convertCopy(file) : file
+    return replaceOpenedFromBytes(
+      target.bytes.slice(0),
+      fitWidthPx,
+      officeDescriptor(target, PPTX_MIME),
+      imported,
+    )
+  }
 
   const openSelected = async (fitWidthPx: number): Promise<OpenResult | null> => {
     if (host.pickDocument && host.confirmDocumentOpened && host.releasePickedDocument) {
-      const picked = await host.pickDocument({ accept: [PPTX_MIME, '.pptx'] })
+      const picked = await host.pickDocument({
+        accept: [PPTX_MIME, '.pptx', '.ppt', '.odp', '.otp'],
+      })
       if (picked.status === 'cancelled') return null
       if (picked.status === 'failed') throw hostPickerFailure(picked.code, picked.error)
 
+      if (isImport(picked.file)) {
+        try {
+          return await openOfficeFile(picked.file, fitWidthPx)
+        } finally {
+          await host.releasePickedDocument(picked.selectionId)
+        }
+      }
       let bound = false
       try {
         const opened = await openPptx(new Uint8Array(picked.file.bytes))
@@ -332,7 +363,7 @@ export function createSlidesWebController(
     // Compatibility only for older custom hosts.
     const selected = await host.pickFile({
       multiple: false,
-      accept: [PPTX_MIME, '.pptx'],
+      accept: [PPTX_MIME, '.pptx', '.ppt', '.odp', '.otp'],
       mode: 'file',
     })
     if (!selected?.[0]) return null
@@ -382,7 +413,7 @@ export function createSlidesWebController(
     if (mode === 'view') return { ok: false, error: 'The presentation is read-only.' }
 
     const bytes = await savePptx(session.opened)
-    const newDocument = currentFile === null
+    const newDocument = currentFile === null || !!session.imported
     const fallback: OfficeFileDescriptor = currentFile ?? {
       id: `new:${Date.now()}`,
       name: safeName(defaultName, 'Untitled.pptx'),
@@ -402,7 +433,7 @@ export function createSlidesWebController(
       file,
       bytes: bytesToArrayBuffer(bytes),
       baseVersion: currentFile?.version ?? null,
-      mode: saveMode,
+      mode: session.imported ? 'saveAs' : saveMode,
       newDocument: newDocument || undefined,
     }
 
@@ -423,6 +454,7 @@ export function createSlidesWebController(
         mimeType: result.file.mimeType || PPTX_MIME,
         size: bytes.byteLength,
       }
+      session.imported = false
       commitSaved(session.opened)
       session.undoStack = []
       session.redoStack = []
@@ -437,7 +469,7 @@ export function createSlidesWebController(
   }
 
   const saveHistoryVersion = async (): Promise<{ ok: boolean; error?: string }> => {
-    if (!session || !currentFile) {
+    if (!session || !currentFile || session.imported) {
       return { ok: false, error: 'Save the new presentation before creating history.' }
     }
     if (!host.saveHistoryVersion) {
@@ -1242,15 +1274,25 @@ export function createSlidesWebController(
         if (message.payload.locale) setLanguage(message.payload.locale)
         pendingNewFile = null
         const file = message.payload.file
-        void openOfficeFile(file, lastFitWidthPx).then((result) => {
-          if (initialOpenResolve) {
-            const resolve = initialOpenResolve
+        void openOfficeFile(file, lastFitWidthPx)
+          .then((result) => {
+            if (initialOpenResolve) {
+              const resolve = initialOpenResolve
+              initialOpenResolve = null
+              resolve(result)
+            } else {
+              for (const handler of openedHandlers) handler(result)
+            }
+          })
+          .catch((error) => {
+            initialOpenResolve?.(null)
             initialOpenResolve = null
-            resolve(result)
-          } else {
-            for (const handler of openedHandlers) handler(result)
-          }
-        })
+            bridge?.send({
+              protocol: OFFICE_PROTOCOL_VERSION,
+              type: 'office:error',
+              payload: { code: 'OPEN_FAILED', message: String(error) },
+            })
+          })
         break
       }
       case 'office:new': {

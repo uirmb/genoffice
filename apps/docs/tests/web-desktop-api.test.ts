@@ -460,3 +460,92 @@ describe('Docs web desktop adapter', () => {
     destroy()
   })
 })
+
+describe('Word imports in UC', () => {
+  it('releases a source selection, retries a cancelled copy and binds only the saved node', async () => {
+    let cancelled = true
+    const { controller, host, saveDocument, initialFile, destroy } = createHarness(
+      async (input) => {
+        if (cancelled) return { ok: false, code: 'CANCELLED', error: 'cancelled' }
+        return { ok: true, file: { ...input.file, id: 'copy', nodeId: 'copy', version: 'v2' } }
+      },
+    )
+    try {
+      const api = controller.desktopApi
+      const bytes = bytesOf('<p>Imported</p>')
+      vi.mocked(host.pickDocument!).mockResolvedValueOnce({
+        status: 'selected',
+        selectionId: 'selection',
+        file: {
+          ...initialFile,
+          nodeId: 'source',
+          parentId: 'home',
+          tenantId: 'tenant',
+          name: 'source.HTML',
+          bytes,
+          size: bytes.byteLength,
+        },
+      })
+      const opened = await api.openDocx()
+      expect(opened).toMatchObject({ importedCopy: true, name: 'source.docx' })
+      expect(await api.confirmOpenDocx!(opened!.selectionId!)).toEqual({ ok: true })
+      expect(host.confirmDocumentOpened).not.toHaveBeenCalled()
+      expect(host.releasePickedDocument).toHaveBeenCalledExactlyOnceWith('selection')
+      expect(await api.saveHistoryVersion!('source.docx', opened!.data)).toMatchObject({
+        ok: false,
+      })
+      expect(await api.saveDocx(opened!.path, opened!.data)).toMatchObject({ ok: false })
+      cancelled = false
+      await api.saveDocx(opened!.path, opened!.data)
+      await api.saveDocx(opened!.path, opened!.data)
+      for (const [input] of saveDocument.mock.calls.slice(0, 2)) {
+        expect(input).toMatchObject({
+          mode: 'saveAs',
+          newDocument: true,
+          baseVersion: null,
+          file: { name: 'source.docx', version: null },
+        })
+        expect(input.file.id).not.toBe(initialFile.id)
+        for (const key of ['nodeId', 'tenantId', 'parentId'])
+          expect(input.file).not.toHaveProperty(key)
+      }
+      expect(saveDocument.mock.calls[2]![0]).toMatchObject({
+        mode: 'save',
+        newDocument: false,
+        baseVersion: 'v2',
+        file: { id: 'copy', nodeId: 'copy' },
+      })
+    } finally {
+      destroy()
+    }
+  })
+  it('keeps the original document when an import has no readable content', async () => {
+    const { controller, emit, host, initialFile, destroy, saveDocument } = createHarness()
+    try {
+      const api = controller.desktopApi
+      const pending = api.consumePendingOpenDocx()
+      emit({
+        protocol: OFFICE_PROTOCOL_VERSION,
+        type: 'office:init',
+        requestId: 'init',
+        payload: { kind: 'docx', mode: 'edit', file: initialFile },
+      })
+      const original = await pending
+      vi.mocked(host.pickDocument!).mockResolvedValueOnce({
+        status: 'selected',
+        selectionId: 'bad',
+        file: { ...initialFile, name: 'empty.html', bytes: bytesOf('<script>alert(1)</script>') },
+      })
+      await expect(api.openDocx()).rejects.toThrow('No readable')
+      expect(host.releasePickedDocument).toHaveBeenCalledExactlyOnceWith('bad')
+      await api.saveDocx(original!.path, original!.data)
+      expect(saveDocument.mock.calls[0]![0]).toMatchObject({
+        mode: 'save',
+        baseVersion: 'v1',
+        file: { id: initialFile.id },
+      })
+    } finally {
+      destroy()
+    }
+  })
+})

@@ -33,6 +33,7 @@ export { AI_PROVIDERS } from '@genoffice/ai-provider'
 export type { AgentToolCall, AgentToolDef } from '@genoffice/agent-core'
 
 export interface OpenResult {
+  importedCopy?: boolean
   path: string
   slides: RenderSlide[]
   /** Slide page size in EMU */

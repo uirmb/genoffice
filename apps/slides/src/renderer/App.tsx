@@ -559,7 +559,14 @@ export function App() {
   }, [hasDoc, fitZoom, rawFit, viewMode])
 
   const applyOpen = useCallback(
-    (result: { path: string; slides: RenderSlide[]; defaultFont?: string } | null) => {
+    (
+      result: {
+        importedCopy?: boolean
+        path: string
+        slides: RenderSlide[]
+        defaultFont?: string
+      } | null,
+    ) => {
       if (!result) return
       setSlides(result.slides)
       setDefaultFont(result.defaultFont ?? null)
@@ -567,7 +574,7 @@ export function App() {
       setCurrent(0)
       setSelectedIds([])
       setEditing(null)
-      setDirty(false)
+      setDirty(!!result.importedCopy)
       setInkTool('select')
       setAiPanelKey((k) => k + 1)
       needsFitRef.current = true
@@ -656,8 +663,11 @@ export function App() {
   )
 
   const openDialog = useCallback(async () => {
-    const r = await window.slidesApi.openPptx(FIT_WIDTH)
-    applyOpen(r)
+    try {
+      applyOpen(await window.slidesApi.openPptx(FIT_WIDTH))
+    } catch (error) {
+      setStatus(String(error))
+    }
   }, [applyOpen])
 
   // Save/export flows live in file-actions.ts; the editing-active flag lets ⌘S wait for the edit overlay to commit

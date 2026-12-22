@@ -98,6 +98,10 @@
     "electron-updater": "^6.8.9",
     "pdf-lib": "^1.17.1",
     "@genoffice/pptx-render": "*",
-    "@genoffice/font-metrics": "*"
+    "@genoffice/font-metrics": "*",
+    "@genoffice/doc2docx": "*",
+    "@genoffice/odf2ooxml": "*",
+    "@genoffice/pdf2docx": "*",
+    "@embedpdf/pdfium": "^2.15.0"
   }
 }

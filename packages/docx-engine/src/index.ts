@@ -14,6 +14,8 @@ export {
   applyImageWrap,
   buildShapeParagraphXml,
   buildTextboxParagraphXml,
+  type TextboxContentParagraph,
+  buildAnchoredTextboxParagraphXml,
   buildWordArtParagraphXml,
   generateCaptionXml,
   generateIndexFieldXml,
@@ -22,6 +24,7 @@ export {
   generateTableXml,
   generateTocFieldXml,
   mergePPrFormat,
+  mergeRPrModel,
   setPPrChange,
   stripPPrChange,
   patchFieldParagraphXml,
@@ -69,6 +72,8 @@ export {
   BLANK_ORDERED_NUM_ID,
   buildBlankDocx,
   type BlankDocxOptions,
+  BLANK_STYLES_BY_NAME,
+  BLANK_STYLE_ON_TOGGLES_BY_ID,
   type CustomNumberingLevel,
 } from './blank'
 export {

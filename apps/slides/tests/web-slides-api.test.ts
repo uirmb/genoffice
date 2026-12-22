@@ -420,3 +420,59 @@ it('publishes dirty transitions once and unsubscribes the ribbon listener', () =
   expect(changes.mock.calls).toEqual([[true], [false]])
   controller.destroy()
 })
+
+it('imports a presentation as an unbound copy, then saves against the new UC node', async () => {
+  const { host, controller, saveDocument, saveHistoryVersion } = createHarness()
+  const blank = arrayBufferOf(await createBlankPptx())
+  class Converter {
+    onmessage?: (event: { data: Uint8Array }) => void
+    postMessage() {
+      this.onmessage?.({ data: new Uint8Array(blank) })
+    }
+    terminate() {}
+  }
+  vi.stubGlobal('Worker', Converter)
+  try {
+    const api = controller.slidesApi
+    vi.mocked(host.pickDocument!).mockResolvedValueOnce({
+      status: 'selected',
+      selectionId: 'legacy',
+      file: {
+        id: 'source',
+        nodeId: 'source',
+        tenantId: 'tenant',
+        parentId: 'folder',
+        name: 'legacy.PPT',
+        mimeType: 'application/vnd.ms-powerpoint',
+        version: 'v7',
+        transport: 'buffer',
+        bytes: blank,
+        size: blank.byteLength,
+      },
+    })
+    expect(await api.openPptx(960)).toMatchObject({ importedCopy: true })
+    expect(host.confirmDocumentOpened).not.toHaveBeenCalled()
+    expect(host.releasePickedDocument).toHaveBeenCalledExactlyOnceWith('legacy')
+    expect(await api.saveHistoryVersion!()).toMatchObject({ ok: false })
+    expect(saveHistoryVersion).not.toHaveBeenCalled()
+    await api.save()
+    await api.save()
+    const first = saveDocument.mock.calls[0]![0]
+    expect(first).toMatchObject({
+      mode: 'saveAs',
+      newDocument: true,
+      baseVersion: null,
+      file: { name: 'legacy.pptx', version: null },
+    })
+    expect(first.file.id).not.toBe('source')
+    for (const key of ['nodeId', 'tenantId', 'parentId']) expect(first.file).not.toHaveProperty(key)
+    expect(saveDocument.mock.calls[1]![0]).toMatchObject({
+      mode: 'save',
+      baseVersion: 'v2',
+      file: { id: 'ppt-created' },
+    })
+  } finally {
+    controller.destroy()
+    vi.unstubAllGlobals()
+  }
+})

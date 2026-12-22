@@ -328,8 +328,12 @@ async function handleEditorMessage(message: EditorToHostMessage): Promise<void> 
       return
     case 'office:save-document': {
       const bytes = message.payload.bytes.slice(0)
-      const saveAs = message.payload.mode === 'saveAs' || message.payload.newDocument === true || !currentFile
-      let targetName = currentFile?.name || message.payload.file.name || 'Untitled.docx'
+      const saveAs =
+        message.payload.mode === 'saveAs' || message.payload.newDocument === true || !currentFile
+      let targetName =
+        (message.payload.newDocument ? message.payload.file.name : currentFile?.name) ||
+        message.payload.file.name ||
+        'Untitled.docx'
 
       if (saveAs) {
         const requested = window.prompt('另存为文件名', targetName)
@@ -371,7 +375,11 @@ async function handleEditorMessage(message: EditorToHostMessage): Promise<void> 
           protocol: OFFICE_PROTOCOL_VERSION,
           type: 'office:save-history-version-result',
           requestId: message.requestId,
-          payload: { ok: false, code: 'NOT_FOUND', error: 'Save the document before creating history.' },
+          payload: {
+            ok: false,
+            code: 'NOT_FOUND',
+            error: 'Save the document before creating history.',
+          },
         })
         return
       }
@@ -397,7 +405,11 @@ async function handleEditorMessage(message: EditorToHostMessage): Promise<void> 
       return
     }
     case 'office:download-document':
-      downloadFile(message.payload.bytes.slice(0), message.payload.file.name, message.payload.file.mimeType)
+      downloadFile(
+        message.payload.bytes.slice(0),
+        message.payload.file.name,
+        message.payload.file.mimeType,
+      )
       send({
         protocol: OFFICE_PROTOCOL_VERSION,
         type: 'office:download-document-result',
@@ -441,7 +453,11 @@ async function handleEditorMessage(message: EditorToHostMessage): Promise<void> 
       return
     }
     case 'office:export-document':
-      downloadFile(message.payload.bytes.slice(0), message.payload.file.name, message.payload.file.mimeType)
+      downloadFile(
+        message.payload.bytes.slice(0),
+        message.payload.file.name,
+        message.payload.file.mimeType,
+      )
       send({
         protocol: OFFICE_PROTOCOL_VERSION,
         type: 'office:export-document-result',

@@ -258,7 +258,7 @@ export async function loadFile(
     ctx.setProtection(parsed.protection)
     ctx.setProtectionDirty(false)
     ctx.setCompareResult(null)
-    ctx.dirtyRef.current = false
+    ctx.dirtyRef.current = !!result.importedCopy
     const missing = checkMissingFonts(collectDocFonts(parsed))
     const verticalText = readSections(parsed).some((s) => s.settings.textDirection)
     if (verticalText) {
@@ -633,6 +633,8 @@ async function saveOnce(ctx: FileActionContext, saveAs: boolean, auto: boolean):
         }
         return false
       }
+      // The first save after a Web import can bind a different host path.
+      if (result.path) savedPath = result.path
     }
     if (editor.state.doc !== docSnapshot) {
       // The user kept editing while the save was in flight. Replacing the

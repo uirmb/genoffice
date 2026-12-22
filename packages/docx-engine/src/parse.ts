@@ -180,6 +180,23 @@ export interface ParseExtras {
 
 export async function parseDocx(bytes: Uint8Array): Promise<ParsedDoc & { extras: ParseExtras }> {
   const zip = await loadDocxZip(bytes)
+  let fontTable: ParsedDoc['fontTable']
+  const fontPart = zip.file('word/fontTable.xml')
+  if (fontPart) {
+    try {
+      const root = (xmlParser.parse(await fontPart.async('string')) as XNode[]).find(
+        (n) => 'w:fonts' in n,
+      )
+      if (root)
+        fontTable = findChildren(root, 'w:font').map((f) => ({
+          name: attrsOf(f)['w:name'] ?? '',
+          altName: attrsOf(findChild(f, 'w:altName') ?? {})['w:val'],
+          charset: attrsOf(findChild(f, 'w:charset') ?? {})['w:val'],
+        }))
+    } catch {
+      /* Font substitution hints are optional. */
+    }
+  }
   assertZipWithinLimits(zip)
   await assertZipInflatesWithinLimits(bytes)
   const docFile = zip.file('word/document.xml')
@@ -366,6 +383,7 @@ export async function parseDocx(bytes: Uint8Array): Promise<ParsedDoc & { extras
   }
 
   return {
+    ...(fontTable ? { fontTable } : {}),
     blocks,
     comments,
     protection,
@@ -3353,6 +3371,10 @@ function buildRun(
     const fontAscii = rf.ascii ?? rf.hAnsi
     if (fontAscii) run.fontAscii = fontAscii
     if (rf.cs) run.csFont = rf.cs
+    if (cs) {
+      run.rtl = true
+      if (rf.cs) run.fontCs = rf.cs
+    }
     const spc = parseInt(attrsOf(findChild(rPr, 'w:spacing') ?? {})['w:val'] ?? '', 10)
     if (spc) run.charSpacingTwips = spc
     // w:caps wins over w:smallCaps when both are on (Word)

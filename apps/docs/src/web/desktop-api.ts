@@ -1,3 +1,4 @@
+import { importedCopy, runImportWorker } from '@genoffice/web-runtime'
 import type { ProjectApi } from '@genoffice/project-store'
 import { normalizeLang as normalizeUiLang, type Lang } from '@genoffice/i18n'
 import type {
@@ -28,7 +29,19 @@ type LanguageHandler = Parameters<DesktopApi['onLanguageChanged']>[0]
 type MenuHandler = Parameters<DesktopApi['onMenuCommand']>[0]
 type VoidHandler = () => void
 
+const isImport = (file: OfficeFile) => /\.(doc|odt|ott|pdf|html?)$/i.test(file.name)
+async function convertCopy(file: OfficeFile) {
+  if (file.bytes.byteLength > 64 * 1024 * 1024) throw new Error('Import exceeds 64 MiB.')
+  const bytes = /\.html?$/i.test(file.name)
+    ? await (await import('./html-import')).htmlToDocx(file.bytes)
+    : await runImportWorker(
+        new Worker(new URL('./import.worker.ts', import.meta.url), { type: 'module' }),
+        file,
+      )
+  return importedCopy(file, bytes, 'docx', DOCX_MIME)
+}
 interface WebDocumentContext {
+  imported?: boolean
   file: OfficeFileDescriptor
   path: string
   hash: string
@@ -133,6 +146,7 @@ export function createDocsWebDesktopController(
 ): DocsWebDesktopController {
   let current: WebDocumentContext | null = null
   const pendingDocumentSelections = new Map<string, OfficeFile>()
+  const imports = new Map<string, { file: OfficeFile; picked: boolean }>()
   let pendingOpen: OpenFileResult | null = null
   let initialOpenResolve: ((result: OpenFileResult | null) => void) | null = null
   let readyNotified = false
@@ -196,6 +210,7 @@ export function createDocsWebDesktopController(
   const contextToOpenResult = (): OpenFileResult | null =>
     current
       ? {
+          ...(current.imported && mode === 'edit' ? { importedCopy: true } : {}),
           path: current.path,
           name: current.file.name,
           data: current.bytes.slice(0),
@@ -217,7 +232,22 @@ export function createDocsWebDesktopController(
     }
   }
 
+  // Stage conversions until the renderer validates the full document.
+  // A temporary UC selection is released, never bound to the converted copy.
+  const stageImport = async (source: OfficeFile, pickedId?: string) => {
+    try {
+      const file = await convertCopy(source)
+      const id = pickedId ?? file.id
+      const result = await fileToOpenResult(file, id)
+      imports.set(id, { file, picked: !!pickedId })
+      return { ...result, importedCopy: mode === 'edit' }
+    } catch (error) {
+      if (pickedId) await host.releasePickedDocument?.(pickedId)
+      throw error
+    }
+  }
   const setCurrentFile = async (file: OfficeFile): Promise<OpenFileResult> => {
+    if (isImport(file)) return stageImport(file)
     const bytes = file.bytes.slice(0)
     current = {
       file: officeDescriptor(file, DOCX_MIME),
@@ -231,9 +261,12 @@ export function createDocsWebDesktopController(
 
   const openSelectedDocx = async (): Promise<OpenFileResult | null> => {
     if (host.pickDocument && host.confirmDocumentOpened && host.releasePickedDocument) {
-      const picked = await host.pickDocument({ accept: [DOCX_MIME, '.docx'] })
+      const picked = await host.pickDocument({
+        accept: [DOCX_MIME, '.docx', '.doc', '.odt', '.ott', '.pdf', '.htm', '.html'],
+      })
       if (picked.status === 'cancelled') return null
       if (picked.status === 'failed') throw hostPickerFailure(picked.code, picked.error)
+      if (isImport(picked.file)) return stageImport(picked.file, picked.selectionId)
       pendingDocumentSelections.set(picked.selectionId, picked.file)
       return fileToOpenResult(picked.file, picked.selectionId)
     }
@@ -241,7 +274,7 @@ export function createDocsWebDesktopController(
     // Compatibility only for custom/older hosts that have not implemented the stable API.
     const selected = await host.pickFile({
       multiple: false,
-      accept: [DOCX_MIME, '.docx'],
+      accept: [DOCX_MIME, '.docx', '.doc', '.odt', '.ott', '.pdf', '.htm', '.html'],
       mode: 'file',
     })
     if (!selected?.[0]) return null
@@ -253,6 +286,8 @@ export function createDocsWebDesktopController(
     data: ArrayBuffer,
     saveMode: 'save' | 'saveAs' = 'save',
   ): Promise<{ ok: boolean; path?: string; error?: string; reason?: 'external-modified' }> => {
+    if (mode === 'view' && current?.imported)
+      return { ok: false, error: 'The document is read-only.' }
     const fallbackFile: OfficeFileDescriptor = current?.file ?? {
       id: `new:${Date.now()}`,
       name,
@@ -268,14 +303,14 @@ export function createDocsWebDesktopController(
       size: data.byteLength,
     }
 
-    const newDocument = current === null
+    const newDocument = current === null || !!current.imported
     saving = true
     try {
       const result = await host.saveDocument({
         file,
         bytes: data,
         baseVersion: current?.file.version ?? null,
-        mode: saveMode,
+        mode: current?.imported ? 'saveAs' : saveMode,
         newDocument,
       })
       if (!result.ok) {
@@ -343,6 +378,22 @@ export function createDocsWebDesktopController(
     canAutoPersistPathlessDocument: () => false,
     openDocx: openSelectedDocx,
     confirmOpenDocx: async (selectionId) => {
+      const copy = imports.get(selectionId)
+      if (copy) {
+        const bytes = copy.file.bytes.slice(0)
+        const hash = await sha256(bytes)
+        imports.delete(selectionId)
+        if (copy.picked) await host.releasePickedDocument?.(selectionId)
+        current = {
+          file: officeDescriptor(copy.file, DOCX_MIME),
+          path: virtualPath(copy.file),
+          bytes,
+          hash,
+          imported: true,
+        }
+        host.setTitle(copy.file.name)
+        return { ok: true }
+      }
       const candidate = pendingDocumentSelections.get(selectionId)
       if (!candidate || !host.confirmDocumentOpened) {
         return { ok: false, error: 'The pending document selection is no longer available.' }
@@ -366,8 +417,10 @@ export function createDocsWebDesktopController(
       return { ok: true }
     },
     releaseOpenDocx: async (selectionId) => {
-      pendingDocumentSelections.delete(selectionId)
-      await host.releasePickedDocument?.(selectionId)
+      const copy = imports.get(selectionId)
+      imports.delete(selectionId)
+      if (copy?.picked || pendingDocumentSelections.delete(selectionId))
+        await host.releasePickedDocument?.(selectionId)
     },
     openDocxPath: async (path) => (current?.path === path ? contextToOpenResult() : null),
     consumePendingOpenDocx: async () => {
@@ -406,7 +459,8 @@ export function createDocsWebDesktopController(
     saveDocxNew: async (defaultName, data) =>
       saveWithName(current?.file.name ?? defaultName, data, 'save'),
     saveHistoryVersion: async (_defaultName, data) => {
-      if (!current) return { ok: false, error: 'Save the new document before creating history.' }
+      if (!current || current.imported)
+        return { ok: false, error: 'Save the new document before creating history.' }
       if (!host.saveHistoryVersion) {
         return { ok: false, error: 'History versions are not supported by this host.' }
       }
@@ -590,17 +644,27 @@ export function createDocsWebDesktopController(
         if (message.payload.kind !== 'docx') return
         setMode(message.payload.mode)
         if (message.payload.locale) setLanguage(message.payload.locale)
-        void setCurrentFile(message.payload.file).then((result) => {
-          if (initialOpenResolve) {
-            const resolve = initialOpenResolve
+        void setCurrentFile(message.payload.file)
+          .then((result) => {
+            if (initialOpenResolve) {
+              const resolve = initialOpenResolve
+              initialOpenResolve = null
+              resolve(result)
+            } else if (openHandlers.size > 0) {
+              for (const handler of openHandlers) handler(result)
+            } else {
+              pendingOpen = result
+            }
+          })
+          .catch((error) => {
+            initialOpenResolve?.(null)
             initialOpenResolve = null
-            resolve(result)
-          } else if (openHandlers.size > 0) {
-            for (const handler of openHandlers) handler(result)
-          } else {
-            pendingOpen = result
-          }
-        })
+            bridge?.send({
+              protocol: OFFICE_PROTOCOL_VERSION,
+              type: 'office:error',
+              payload: { code: 'OPEN_FAILED', message: String(error) },
+            })
+          })
         break
       }
       case 'office:new': {
@@ -689,6 +753,8 @@ export function createDocsWebDesktopController(
         void host.releasePickedDocument?.(selectionId)
       }
       pendingDocumentSelections.clear()
+      for (const [id, copy] of imports) if (copy.picked) void host.releasePickedDocument?.(id)
+      imports.clear()
       aiStreamHandlers.clear()
     },
   }

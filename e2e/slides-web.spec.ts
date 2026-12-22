@@ -1,3 +1,4 @@
+import { odfFixture, openImport, saveImport } from './import-fixtures'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { expect, test, type Frame, type Page } from '@playwright/test'
@@ -278,4 +279,33 @@ test.describe('Slides Web', () => {
     await exitModal.locator('.modal-actions button').nth(1).click()
     await expect(page.locator('#host-state')).toHaveText('close approved (file-menu)')
   })
+})
+
+test.describe('Slides Web imports', () => {
+  test.skip(!slidesWebUrl, 'Slides Web browser CI only')
+  for (const extension of ['ppt', 'odp']) {
+    test(`imports .${extension} and saves a separate PPTX`, async ({ page }) => {
+      await page.goto(slidesWebUrl!)
+      const bytes =
+        extension === 'ppt'
+          ? await readFile('packages/file-parse/tests/fixtures/legacy-sample.ppt')
+          : await odfFixture('presentation')
+      const marker = extension === 'ppt' ? 'Legacy PPT title' : 'OpenDocument sample'
+      await expect(page.locator('.ribbon-tab-file')).toBeVisible({ timeout: 30000 })
+      await openImport(page, 'deck.' + extension, bytes)
+      await expect
+        .poll(
+          () =>
+            page.evaluate(async () =>
+              JSON.stringify(await (window as any).slidesApi.getRenderSlides()),
+            ),
+          { timeout: 30000 },
+        )
+        .toContain(marker.split(' ')[0]!)
+      const result = await openPptx(
+        new Uint8Array(await readFile(await saveImport(page, 'deck.pptx'))),
+      )
+      expect(JSON.stringify(result.deck.slides)).toContain(marker)
+    })
+  }
 })

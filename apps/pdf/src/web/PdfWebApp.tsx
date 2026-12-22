@@ -338,9 +338,12 @@ export function PdfWebApp({ host, bridge, runtimeMode }: PdfWebAppProps): ReactE
   )
 
   const preparePdf = useCallback(async (file: OfficeFile): Promise<PreparedPdf> => {
-    if (!isPdfOfficeFile(file)) throw new Error(`Unsupported file type: ${file.name}`)
+    const visio = /\.vsdx$/i.test(file.name)
+    if (!visio && !isPdfOfficeFile(file)) throw new Error(`Unsupported file type: ${file.name}`)
     const loadingTask = getDocument({
-      data: file.bytes.slice(0),
+      data: visio
+        ? await (await import('./visio-preview')).visioPreview(file.bytes)
+        : file.bytes.slice(0),
       ...DOC_OPTS,
     })
     try {
@@ -422,7 +425,7 @@ export function PdfWebApp({ host, bridge, runtimeMode }: PdfWebAppProps): ReactE
     try {
       if (host.pickDocument) {
         const selection = await host.pickDocument({
-          accept: [...PDF_WEB_ACCEPT],
+          accept: [...PDF_WEB_ACCEPT, '.vsdx'],
         })
         if (selection.status === 'cancelled') return
         if (selection.status === 'failed') throw new Error(selection.error)
@@ -447,7 +450,7 @@ export function PdfWebApp({ host, bridge, runtimeMode }: PdfWebAppProps): ReactE
       }
 
       const selected = await host.pickFile({
-        accept: [...PDF_WEB_ACCEPT],
+        accept: [...PDF_WEB_ACCEPT, '.vsdx'],
         multiple: false,
         mode: 'file',
       })

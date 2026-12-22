@@ -1,6 +1,7 @@
 import type { Lang } from '@genoffice/i18n'
 
 export interface OpenFileResult {
+  importedCopy?: boolean
   path: string
   name: string
   /** raw docx bytes */
@@ -168,7 +169,7 @@ export interface DesktopApi {
     path: string,
     data: ArrayBuffer,
     auto?: boolean,
-  ): Promise<{ ok: boolean; error?: string; reason?: 'external-modified' }>
+  ): Promise<{ ok: boolean; path?: string; error?: string; reason?: 'external-modified' }>
   /** crash-recovery copy of a dirty document, stored under userData */
   writeRecoveryCopy(path: string, data: ArrayBuffer): Promise<{ ok: boolean }>
   /** tab closed but webContents kept alive (shell freeze workaround) — stop background timers */

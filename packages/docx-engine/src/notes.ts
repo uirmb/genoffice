@@ -92,6 +92,8 @@ function noteRichParas(entryXml: string): NoteRun[][] {
       if (!text) continue
       const rPr = /<w:rPr>[\s\S]*?<\/w:rPr>/.exec(inner)?.[0] ?? ''
       const run: NoteRun = { text }
+      const fontAscii = /<w:rFonts\b[^>]*w:ascii="([^"]+)"/.exec(rPr)?.[1]
+      if (fontAscii) run.fontAscii = fontAscii
       if (flag(rPr, 'b')) run.bold = true
       if (flag(rPr, 'i')) run.italic = true
       // w:u is not a boolean prop: underline needs an explicit non-"none" w:val
@@ -171,6 +173,24 @@ function noteEntryXml(kind: NoteKind, note: NoteInfo): string {
         ? `<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><${refTag}/></w:r>` +
           '<w:r><w:t xml:space="preserve"> </w:t></w:r>'
         : ''
+    const rich = note.richParas?.[i]
+    if (rich?.length && rich.map((r) => r.text).join('') === line) {
+      const runs = rich
+        .map((r, j) => {
+          const font = r.fontAscii ? escapeXmlAttr(r.fontAscii) : ''
+          const props =
+            (font ? `<w:rFonts w:ascii="${font}" w:hAnsi="${font}"/>` : '') +
+            (r.bold ? '<w:b/>' : '') +
+            (r.italic ? '<w:i/>' : '') +
+            (r.strike ? '<w:strike/>' : '') +
+            (r.color ? `<w:color w:val="${escapeXmlAttr(r.color)}"/>` : '') +
+            (r.sizeHalfPoints ? `<w:sz w:val="${r.sizeHalfPoints}"/>` : '') +
+            (r.underline ? '<w:u w:val="single"/>' : '')
+          return `<w:r><w:rPr>${props}</w:rPr><w:t xml:space="preserve">${i === 0 && j === 0 ? ' ' : ''}${escapeXmlText(r.text)}</w:t></w:r>`
+        })
+        .join('')
+      return `<w:p>${i === 0 ? refRun.slice(0, refRun.indexOf('</w:r>') + 6) : ''}${runs}</w:p>`
+    }
     const textRun =
       line === '' ? '' : `<w:r><w:t xml:space="preserve">${escapeXmlText(line)}</w:t></w:r>`
     return `<w:p>${refRun}${textRun}</w:p>`

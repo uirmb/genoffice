@@ -9,6 +9,14 @@ export interface RevisionInfo {
 
 /** A styled text run inside a paragraph-like block. */
 export interface Run {
+  rtl?: boolean
+  fontCs?: string
+  eastAsiaFont?: string
+  vanish?: boolean
+  vanishOwn?: boolean
+  positionHalfPoints?: number
+  kernHalfPoints?: number
+  capsOff?: boolean
   text: string
   /**
    * Original <w:rPr> slice (serialized from the parse tree). Written back via
@@ -55,7 +63,7 @@ export interface Run {
   /** East Asian emphasis mark (w:em). Display only; saving is kept faithful by rawRPr */
   em?: 'dot' | 'comma' | 'circle' | 'underDot'
   /** hyperlink info; rId references an existing relationship in the original docx */
-  link?: { href: string; rId?: string; tooltip?: string }
+  link?: { plain?: boolean; href: string; rId?: string; tooltip?: string }
   /**
    * ids of comments whose range covers this run. Only set when the whole
    * commentRangeStart..End pair lives inside the same paragraph, so an edited
@@ -207,6 +215,7 @@ export interface TabStop {
 
 /** Declared look of one w:pBdr side. */
 export interface ParaBorderLine {
+  spacePt?: number
   /** hex without '#' (w:color); undefined = auto */
   color?: string
   /** line width in pt (w:sz eighth-points / 8) */
@@ -215,6 +224,9 @@ export interface ParaBorderLine {
 
 /** Paragraph-level formatting that survives regeneration (subset of w:pPr). */
 export interface ParaFormat {
+  charIndents?: { firstLine: number }
+  borderStyle?: { color?: string; szEighths?: number; spacePt?: number }
+  frame?: { xTwips: number; yTwips: number; wTwips: number }
   /** w:jc */
   align?: ParaAlign
   /** line spacing as a multiple of single (w:spacing w:line / 240, lineRule="auto") */
@@ -292,6 +304,8 @@ export interface DocGrid {
 
 /** Page setup stored in the trailing w:sectPr. All lengths in twips. */
 export interface SectionSettings {
+  colWidths?: number[]
+  bidi?: boolean
   pageWidth: number
   pageHeight: number
   orientation: 'portrait' | 'landscape'
@@ -455,6 +469,7 @@ export interface HfPartInfo {
 
 /** One display run of footnote/endnote body text (for page-bottom rendering; editing still uses plain text) */
 export interface NoteRun {
+  fontAscii?: string
   text: string
   bold?: boolean
   italic?: boolean
@@ -656,6 +671,7 @@ export interface TableCell {
 
 /** Editable interchange model of a table block, extracted from or generated to OOXML. */
 export interface TableModel {
+  floatPos?: { xTwips: number; yTwips: number }
   rows: TableCell[][]
   /** relative column widths in percent (from w:tblGrid) */
   colWidthsPct?: number[]
@@ -745,6 +761,14 @@ export type ImageWrap =
 
 /** A new image to embed at save time (becomes word/media/... + relationship). */
 export interface NewImage {
+  zOrder?: number
+  paraSpacing?: {
+    beforeTwips?: number
+    afterTwips?: number
+    lineTwips?: number
+    lineRule?: 'atLeast' | 'exact'
+  }
+  posOffsetEmu?: { x: number; y: number; relativeTo?: 'page' | 'margin' }
   /** raw image bytes, base64 encoded */
   base64: string
   mime: 'image/png' | 'image/jpeg' | 'image/gif'
@@ -1222,6 +1246,7 @@ export interface ThemeColors {
 }
 
 export interface ParsedDoc {
+  fontTable?: Array<{ name: string; altName?: string; charset?: string }>
   blocks: Block[]
   /** comments from word/comments.xml, in file order */
   comments: CommentInfo[]
