@@ -136,6 +136,27 @@ jobs:
       - name: Generate sheets fixtures
         run: npm run fixtures -w @genoffice/sheets
 
+      # The full Playwright suite includes PDF and Markdown specs that open
+      # preview URLs even when launched alongside the Electron tests.
+      - name: Serve PDF and Markdown Web and iframe hosts
+        run: |
+          npm run build:web:pdf
+          npm run build:web-pdf-host
+          npm run build:web:markdown
+          npm run build:web-markdown-host
+          preview() {
+            local root="$1" config="$2" port="$3"
+            (cd "$root" && npx vite preview --config "$config" --host 127.0.0.1 --port "$port" --strictPort) > "/tmp/preview-$port.log" 2>&1 &
+            curl -fsS --retry 15 --retry-connrefused --retry-delay 1 "http://127.0.0.1:$port/" >/dev/null || {
+              cat "/tmp/preview-$port.log"
+              return 1
+            }
+          }
+          preview apps/pdf vite.web.config.ts 5276
+          preview . examples/web-pdf-host/vite.config.ts 8083
+          preview apps/markdown vite.web.config.ts 5277
+          preview . examples/web-markdown-host/vite.config.ts 18084
+
       # Newer Ubuntu kernels ship an AppArmor policy that blocks unprivileged
       # user namespaces, which kills the Chromium zygote even with --no-sandbox
       # (window opens, renderer never loads). The knob only exists on kernels
@@ -155,6 +176,7 @@ jobs:
       - name: E2E (Electron shell)
         env:
           DEBUG: 'pw:browser'
+          MARKDOWN_WEB_HOST_E2E_URL: http://127.0.0.1:18084/
         run: xvfb-run --auto-servernum -- npm run test:e2e
 
       - name: Upload E2E artifacts on failure
