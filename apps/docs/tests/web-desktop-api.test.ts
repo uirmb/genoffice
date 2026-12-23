@@ -516,6 +516,35 @@ describe('Word imports in UC', () => {
     }
   })
 
+  it('rejects a failed startup import instead of opening a new blank document', async () => {
+    const { controller, emit, initialFile, host, send, destroy } = createHarness()
+    try {
+      const pending = controller.desktopApi.consumePendingOpenDocx()
+      const bytes = bytesOf('<script>ignored</script>')
+      emit({
+        protocol: OFFICE_PROTOCOL_VERSION,
+        type: 'office:init',
+        requestId: 'failed-import',
+        payload: {
+          kind: 'docx',
+          mode: 'edit',
+          file: { ...initialFile, name: 'empty.html', bytes, size: bytes.byteLength },
+        },
+      })
+      await expect(pending).rejects.toThrow('No readable')
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'office:error',
+          payload: expect.objectContaining({ code: 'OPEN_FAILED' }),
+        }),
+      )
+      expect(host.setTitle).not.toHaveBeenCalled()
+      expect(host.saveDocument).not.toHaveBeenCalled()
+    } finally {
+      destroy()
+    }
+  })
+
   it('requires Word HTML markers and respects BOM and legacy encoding declarations', () => {
     for (const sample of [
       '',

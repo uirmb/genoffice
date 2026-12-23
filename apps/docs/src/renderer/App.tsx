@@ -132,6 +132,8 @@ import {
   exportPdf as exportPdfImpl,
   loadFile as loadFileImpl,
   newFile as newFileImpl,
+  openInitialDocument,
+  reportOpenFailure,
   save as saveImpl,
   writeRecoveryCopy as writeRecoveryCopyImpl,
   type FileActionContext,
@@ -279,9 +281,8 @@ export function App() {
   // subscribe to language switches for re-render; strings all go through module-level t, so memoized callbacks never capture stale closures
   const { lang } = useI18n()
   const [doc, setDoc] = useState<DocState | null>(null)
-  /** true until the pending-open / new-blank boot checks settle; the start screen stays hidden meanwhile */
-  const bootPendingRef = useRef<Promise<[OpenFileResult | null, boolean]> | null>(null)
-  const bootHandledRef = useRef(false)
+  const bootStartedRef = useRef(false)
+  const [initialOpenError, setInitialOpenError] = useState('')
   const [_recent, setRecent] = useState<string[]>([])
   const [settings, setSettings] = useState<AiSettings>(DEFAULT_SETTINGS)
   const [showAi, setShowAi] = useState(() => localStorage.getItem('aidocs.showAi') !== '0')
@@ -742,6 +743,7 @@ export function App() {
     saveIncompleteRef,
     pendingMixedExportRef,
     setStatus,
+    setInitialOpenError,
     setRecent,
     setShowAi,
     setDoc,
@@ -862,40 +864,19 @@ export function App() {
     const unsubscribe = window.desktop.onOpenDocx((result) => {
       void loadFile(result)
     })
-    // With no pending file the window lands directly in the editor on a blank document
-    // (the AI panel carries the generate-from-prompt flow). StrictMode runs the mount
-    // effect twice but the pending queues can only be consumed once, so the consume
-    // Promise lives in a ref and its result is processed only once.
-    bootPendingRef.current ??= Promise.all([
-      window.desktop.consumePendingOpenDocx(),
-      // Still consume the one-shot new-blank flag so it doesn't leak into the next open
-      window.desktop.consumeNewBlankDoc(),
-    ])
-    void bootPendingRef.current
-      .then(async ([pending]) => {
-        if (bootHandledRef.current) return
-        bootHandledRef.current = true
-        if (pending) await loadFile(pending)
-        else await newFile()
-      })
-      // Open failures also land on a blank document, or the tab stays at "Opening…" forever
-      .catch(() => {
-        if (bootHandledRef.current) return
-        bootHandledRef.current = true
-        void newFile().catch(() => {})
-      })
+    // StrictMode mounts the effect twice, but the pending queues can only be consumed once.
+    if (!bootStartedRef.current) {
+      bootStartedRef.current = true
+      void openInitialDocument(() => fileCtxRef.current)
+    }
     return unsubscribe
-    // newFile depends on editor (already in deps); we capture it by closure
-    // rather than listing it to avoid a forward-reference TypeScript error
-    // (newFile is declared after this effect in source order).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, loadFile])
 
   const openFile = useCallback(async () => {
     try {
       await loadFile(await window.desktop.openDocx())
     } catch (error) {
-      setStatus(t('appOpenFailed', { error: String(error) }))
+      reportOpenFailure(fileCtxRef.current, error)
     }
   }, [loadFile])
 
@@ -2990,7 +2971,18 @@ export function App() {
                     </div>
                   </div>
                 ) : (
-                  <div className="start-screen start-booting">{t('appStartOpening')}</div>
+                  <div className="start-screen start-booting">
+                    {initialOpenError ? (
+                      <div>
+                        <p role="alert">{initialOpenError}</p>
+                        <button className="btn-primary file-menu-open" onClick={openFile}>
+                          {t('ribbonOpen')}
+                        </button>
+                      </div>
+                    ) : (
+                      <span role="status">{t('appStartOpening')}</span>
+                    )}
+                  </div>
                 )}
               </main>
               {doc && splitView && (

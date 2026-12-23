@@ -71,6 +71,7 @@ export interface FileActionContext {
   saveIncompleteRef: { current: boolean }
   pendingMixedExportRef: { current: boolean | string }
   setStatus: (status: string) => void
+  setInitialOpenError: (message: string) => void
   setRecent: (paths: string[]) => void
   setShowAi: (show: boolean) => void
   setDoc: Dispatch<SetStateAction<DocState | null>>
@@ -175,11 +176,36 @@ function resetEditorHistory(editor: Editor): void {
   editor.registerPlugin(history((plugin.spec as { config?: object }).config))
 }
 
+export function reportOpenFailure(
+  ctx: FileActionContext,
+  error: unknown,
+  key: 'appOpenFailed' | 'appNewFailed' = 'appOpenFailed',
+): void {
+  const message = t(key, { error: error instanceof Error ? error.message : String(error) })
+  ctx.setStatus(message)
+  if (!ctx.doc) ctx.setInitialOpenError(message)
+}
+
+export async function openInitialDocument(getContext: () => FileActionContext): Promise<void> {
+  try {
+    const [pending] = await Promise.all([
+      window.desktop.consumePendingOpenDocx(),
+      window.desktop.consumeNewBlankDoc(),
+    ])
+    // Only a successful empty queue means "new". A failed import must never create a blank replacement.
+    if (pending) await loadFile(getContext(), pending)
+    else await newFile(getContext())
+  } catch (error) {
+    reportOpenFailure(getContext(), error)
+  }
+}
+
 export async function loadFile(
   ctx: FileActionContext,
   result: OpenFileResult | null,
 ): Promise<void> {
   if (!result || !ctx.editor) return
+  if (!ctx.doc) ctx.setInitialOpenError('')
   let selectionBound = false
   try {
     const parsed = await parseDocx(new Uint8Array(result.data))
@@ -192,7 +218,7 @@ export async function loadFile(
       const binding = await window.desktop.confirmOpenDocx(result.selectionId)
       if (!binding.ok) {
         await window.desktop.releaseOpenDocx?.(result.selectionId)
-        ctx.setStatus(t('appOpenFailed', { error: binding.error ?? 'File binding failed.' }))
+        reportOpenFailure(ctx, binding.error ?? 'File binding failed.')
         return
       }
       selectionBound = true
@@ -278,7 +304,7 @@ export async function loadFile(
     if (result.selectionId && !selectionBound) {
       await window.desktop.releaseOpenDocx?.(result.selectionId).catch(() => {})
     }
-    ctx.setStatus(t('appOpenFailed', { error: String(err) }))
+    reportOpenFailure(ctx, err)
   }
 }
 
@@ -331,7 +357,7 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     ctx.setStatus(t('appNewDocCreated'))
     return true
   } catch (err) {
-    ctx.setStatus(t('appNewFailed', { error: String(err) }))
+    reportOpenFailure(ctx, err, 'appNewFailed')
     return false
   }
 }

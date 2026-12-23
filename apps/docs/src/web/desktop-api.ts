@@ -152,7 +152,10 @@ export function createDocsWebDesktopController(
   const pendingDocumentSelections = new Map<string, OfficeFile>()
   const imports = new Map<string, { file: OfficeFile; picked: boolean }>()
   let pendingOpen: OpenFileResult | null = null
-  let initialOpenResolve: ((result: OpenFileResult | null) => void) | null = null
+  let initialOpen: {
+    resolve: (result: OpenFileResult | null) => void
+    reject: (error: unknown) => void
+  } | null = null
   let readyNotified = false
   let pendingStateRequestId: string | null = null
   let pendingHostCloseRequest: { requestId: string; reason: 'window-close' } | null = null
@@ -438,9 +441,9 @@ export function createDocsWebDesktopController(
       // The App registers onOpenDocx before calling this method. Announce readiness
       // only now, then keep the initial boot open pending until the host replies
       // with office:init. This prevents a blank document from racing the real file.
-      notifyReady()
-      return new Promise<OpenFileResult | null>((resolve) => {
-        initialOpenResolve = resolve
+      return new Promise<OpenFileResult | null>((resolve, reject) => {
+        initialOpen = { resolve, reject }
+        notifyReady()
       })
     },
     consumeNewBlankDoc: async () => false,
@@ -650,10 +653,9 @@ export function createDocsWebDesktopController(
         if (message.payload.locale) setLanguage(message.payload.locale)
         void setCurrentFile(message.payload.file)
           .then((result) => {
-            if (initialOpenResolve) {
-              const resolve = initialOpenResolve
-              initialOpenResolve = null
-              resolve(result)
+            if (initialOpen) {
+              initialOpen.resolve(result)
+              initialOpen = null
             } else if (openHandlers.size > 0) {
               for (const handler of openHandlers) handler(result)
             } else {
@@ -661,8 +663,10 @@ export function createDocsWebDesktopController(
             }
           })
           .catch((error) => {
-            initialOpenResolve?.(null)
-            initialOpenResolve = null
+            // Resolving with null tells the renderer to create a blank document.
+            // A failed import must never take that path.
+            initialOpen?.reject(error)
+            initialOpen = null
             bridge?.send({
               protocol: OFFICE_PROTOCOL_VERSION,
               type: 'office:error',
@@ -686,10 +690,9 @@ export function createDocsWebDesktopController(
           : null
         if (file) host.setTitle(file.name)
         pendingOpen = null
-        if (initialOpenResolve) {
-          const resolve = initialOpenResolve
-          initialOpenResolve = null
-          resolve(null)
+        if (initialOpen) {
+          initialOpen.resolve(null)
+          initialOpen = null
         } else {
           for (const handler of menuHandlers) handler('new' satisfies MenuCommand)
         }
@@ -745,8 +748,8 @@ export function createDocsWebDesktopController(
       languageHandlers.clear()
       modeHandlers.clear()
       pendingSaveRequestIds.clear()
-      initialOpenResolve?.(null)
-      initialOpenResolve = null
+      initialOpen?.resolve(null)
+      initialOpen = null
       teardownHandlers.clear()
       menuHandlers.clear()
       closeCheckHandlers.clear()
