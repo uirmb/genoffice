@@ -132,6 +132,8 @@ import {
   exportPdf as exportPdfImpl,
   loadFile as loadFileImpl,
   newFile as newFileImpl,
+  openInitialDocument,
+  reportOpenFailure,
   save as saveImpl,
   writeRecoveryCopy as writeRecoveryCopyImpl,
   type FileActionContext,
@@ -279,9 +281,8 @@ export function App() {
   // subscribe to language switches for re-render; strings all go through module-level t, so memoized callbacks never capture stale closures
   const { lang } = useI18n()
   const [doc, setDoc] = useState<DocState | null>(null)
-  /** true until the pending-open / new-blank boot checks settle; the start screen stays hidden meanwhile */
-  const bootPendingRef = useRef<Promise<[OpenFileResult | null, boolean]> | null>(null)
-  const bootHandledRef = useRef(false)
+  const bootStartedRef = useRef(false)
+  const [initialOpenError, setInitialOpenError] = useState('')
   const [_recent, setRecent] = useState<string[]>([])
   const [settings, setSettings] = useState<AiSettings>(DEFAULT_SETTINGS)
   const [showAi, setShowAi] = useState(() => localStorage.getItem('aidocs.showAi') !== '0')
@@ -742,6 +743,7 @@ export function App() {
     saveIncompleteRef,
     pendingMixedExportRef,
     setStatus,
+    setInitialOpenError,
     setRecent,
     setShowAi,
     setDoc,
@@ -862,37 +864,20 @@ export function App() {
     const unsubscribe = window.desktop.onOpenDocx((result) => {
       void loadFile(result)
     })
-    // With no pending file the window lands directly in the editor on a blank document
-    // (the AI panel carries the generate-from-prompt flow). StrictMode runs the mount
-    // effect twice but the pending queues can only be consumed once, so the consume
-    // Promise lives in a ref and its result is processed only once.
-    bootPendingRef.current ??= Promise.all([
-      window.desktop.consumePendingOpenDocx(),
-      // Still consume the one-shot new-blank flag so it doesn't leak into the next open
-      window.desktop.consumeNewBlankDoc(),
-    ])
-    void bootPendingRef.current
-      .then(async ([pending]) => {
-        if (bootHandledRef.current) return
-        bootHandledRef.current = true
-        if (pending) await loadFile(pending)
-        else await newFile()
-      })
-      // Open failures also land on a blank document, or the tab stays at "Opening…" forever
-      .catch(() => {
-        if (bootHandledRef.current) return
-        bootHandledRef.current = true
-        void newFile().catch(() => {})
-      })
+    // StrictMode mounts the effect twice, but the pending queues can only be consumed once.
+    if (!bootStartedRef.current) {
+      bootStartedRef.current = true
+      void openInitialDocument(() => fileCtxRef.current)
+    }
     return unsubscribe
-    // newFile depends on editor (already in deps); we capture it by closure
-    // rather than listing it to avoid a forward-reference TypeScript error
-    // (newFile is declared after this effect in source order).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, loadFile])
 
   const openFile = useCallback(async () => {
-    await loadFile(await window.desktop.openDocx())
+    try {
+      await loadFile(await window.desktop.openDocx())
+    } catch (error) {
+      reportOpenFailure(fileCtxRef.current, error)
+    }
   }, [loadFile])
 
   /** new document from the built-in blank template (AI can then generate into it) */
@@ -908,6 +893,26 @@ export function App() {
   const save = useCallback(
     (saveAs: boolean, auto = false) => saveImpl(fileCtxRef.current, saveAs, auto),
     [],
+  )
+
+  // Manual Save owns an immediate single-flight lock. React disables the UI on
+  // the next render; this ref closes the same-frame double-click/shortcut race.
+  // Autosave and close-guard saves keep their existing serializer semantics.
+  const [saving, setSaving] = useState(false)
+  const manualSaveInFlightRef = useRef(false)
+  const manualSave = useCallback(
+    async (saveAs = false): Promise<boolean> => {
+      if (manualSaveInFlightRef.current) return false
+      manualSaveInFlightRef.current = true
+      setSaving(true)
+      try {
+        return await save(saveAs)
+      } finally {
+        manualSaveInFlightRef.current = false
+        setSaving(false)
+      }
+    },
+    [save],
   )
 
   const [showExitConfirm, setShowExitConfirm] = useState(false)
@@ -1615,6 +1620,7 @@ export function App() {
       setLastPageNo(null)
       return
     }
+    if (showPagePreview) return
     const scroller = document.querySelector('.editor-scroll')
     if (!scroller) return
     const factor = zoom / 100
@@ -2075,6 +2081,7 @@ export function App() {
     editor,
     viewMode,
     readMode,
+    showPagePreview,
     blockMetaOf,
     pageFootnotesOf,
     endnoteItems,
@@ -2242,7 +2249,7 @@ export function App() {
       const canEdit = !!editor?.isEditable && focusInEditor()
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         e.preventDefault()
-        void save(e.shiftKey)
+        void manualSave(e.shiftKey)
       }
       if ((e.metaKey || e.ctrlKey) && e.key === 'o') {
         e.preventDefault()
@@ -2292,7 +2299,7 @@ export function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [save, openFile, editor, doc, updateFields])
+  }, [manualSave, openFile, editor, doc, updateFields])
 
   // double-click an inline equation / click an equation block's edit button (ones with LaTeX source) → reopen the equation dialog for editing
   useEffect(() => {
@@ -2321,10 +2328,10 @@ export function App() {
           if (payload) void openRecent(payload)
           break
         case 'save':
-          void save(false)
+          void manualSave()
           break
         case 'save-as':
-          void save(true)
+          void manualSave(true)
           break
         case 'undo':
           editor?.chain().focus().undo().run()
@@ -2422,7 +2429,7 @@ export function App() {
     newFile,
     openFile,
     openRecent,
-    save,
+    manualSave,
     exportPdf,
     zoomFit,
     openStats,
@@ -2512,8 +2519,8 @@ export function App() {
     createListDef: (levels: CustomNumberingLevel[]) => createCustomListDef(levels),
     onParagraphDialog: () => setShowParaDialog(true),
     onOpen: () => void openFile(),
-    onSave: () => void save(false),
-    onSaveAs: () => void save(true),
+    onSave: () => void manualSave(),
+    onSaveAs: () => void manualSave(true),
     onToggleAi: () => setShowAi((v) => !v),
     onSection: (next: SectionSettings) => {
       // layout applies to the cursor's section; the final section's sectPr goes through SaveOptions.section (also drives canvas geometry)
@@ -2619,10 +2626,15 @@ export function App() {
         <button
           className="qa-btn"
           title={t('appSaveShortcutTip')}
-          disabled={!canSaveCurrentDocument}
-          onClick={() => void save(false)}
+          disabled={saving || !canSaveCurrentDocument}
+          aria-busy={saving}
+          onClick={() => void manualSave()}
         >
-          <IconSave size={16} />
+          {saving ? (
+            <span className="save-loading-spinner" aria-hidden="true" />
+          ) : (
+            <IconSave size={16} />
+          )}
         </button>
         <button
           className="qa-btn"
@@ -2653,7 +2665,7 @@ export function App() {
       </>
     ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [hasDoc, canSaveCurrentDocument, autoSave, editor, save, lang],
+    [hasDoc, canSaveCurrentDocument, autoSave, editor, manualSave, saving, lang],
   )
 
   if (!editor) return null
@@ -2712,6 +2724,7 @@ export function App() {
           formatState={formatState}
           hasDoc={hasDoc}
           canSaveCurrentDocument={canSaveCurrentDocument}
+          saving={saving}
           blocks={doc?.parsed.blocks ?? EMPTY_BLOCKS}
           styles={ribbonStyles}
           docDefaults={doc?.parsed.docDefaults}
@@ -2958,7 +2971,18 @@ export function App() {
                     </div>
                   </div>
                 ) : (
-                  <div className="start-screen start-booting">{t('appStartOpening')}</div>
+                  <div className="start-screen start-booting">
+                    {initialOpenError ? (
+                      <div>
+                        <p role="alert">{initialOpenError}</p>
+                        <button className="btn-primary file-menu-open" onClick={openFile}>
+                          {t('ribbonOpen')}
+                        </button>
+                      </div>
+                    ) : (
+                      <span role="status">{t('appStartOpening')}</span>
+                    )}
+                  </div>
                 )}
               </main>
               {doc && splitView && (
@@ -3156,6 +3180,9 @@ export function App() {
               headerEven: doc.parsed.headerEven?.images,
               footerEven: doc.parsed.footerEven?.images,
             },
+          }}
+          clearPageGaps={() => {
+            if (editor) setPageGaps(editor.view, [])
           }}
           watermark={watermark}
           pageColor={pageColor}

@@ -195,15 +195,8 @@ function officeCapabilities() {
 }
 
 function descriptorOf(file: OfficeFile): OfficeFileDescriptor {
-  return {
-    id: file.id,
-    ...(file.nodeId ? { nodeId: file.nodeId } : {}),
-    ...(file.tenantId ? { tenantId: file.tenantId } : {}),
-    name: file.name,
-    mimeType: file.mimeType,
-    ...(file.size === undefined ? {} : { size: file.size }),
-    ...(file.version === undefined ? {} : { version: file.version }),
-  }
+  const { bytes: _bytes, ...descriptor } = file
+  return descriptor
 }
 
 function unwrapLaunchParams(value: unknown): Record<string, any> {
@@ -234,6 +227,7 @@ function fileIdentity(value: unknown): string | null {
 
 function fileDescriptorFromUc(
   value: unknown,
+  size: number,
   fallback?: OfficeFileDescriptor | null,
   fallbackName = 'workbook.xlsx',
 ): OfficeFileDescriptor {
@@ -256,6 +250,7 @@ function fileDescriptorFromUc(
     versionValue(root.fileVersion) ??
     fallback?.version
   return {
+    transport: 'buffer',
     id,
     nodeId: stringValue(candidate.nodeId) || stringValue(root.nodeId) || fallback?.nodeId || id,
     ...(stringValue(candidate.tenantId) || stringValue(root.tenantId) || fallback?.tenantId
@@ -272,14 +267,8 @@ function fileDescriptorFromUc(
       stringValue(root.contentType) ||
       fallback?.mimeType ||
       XLSX_MIME,
-    ...(typeof candidate.size === 'number'
-      ? { size: candidate.size }
-      : typeof root.size === 'number'
-        ? { size: root.size }
-        : fallback?.size === undefined
-          ? {}
-          : { size: fallback.size }),
-    ...(version === undefined ? {} : { version }),
+    size,
+    version: version ?? null,
   }
 }
 
@@ -292,10 +281,9 @@ async function officeFileFromUc(
   const blob =
     candidate.blob instanceof Blob ? candidate.blob : root.blob instanceof Blob ? root.blob : null
   if (!blob) throw new Error('UC 未返回可读取的文件 Blob。')
-  const descriptor = fileDescriptorFromUc(value, null, fallbackName)
+  const descriptor = fileDescriptorFromUc(value, blob.size, null, fallbackName)
   return {
     ...descriptor,
-    size: descriptor.size ?? blob.size,
     bytes: await blob.arrayBuffer(),
     transport: 'buffer',
   }
@@ -445,7 +433,12 @@ async function handleDocumentOpened(
       { selectionId: message.payload.selectionId },
       30_000,
     )
-    const descriptor = fileDescriptorFromUc(result, descriptorOf(candidate), candidate.name)
+    const descriptor = fileDescriptorFromUc(
+      result,
+      candidate.bytes.byteLength,
+      descriptorOf(candidate),
+      candidate.name,
+    )
     currentFile = {
       ...candidate,
       ...descriptor,
@@ -603,7 +596,12 @@ async function saveOfficeDocument(
       return
     }
 
-    const descriptor = fileDescriptorFromUc(result, saveAs ? null : currentFile, filename)
+    const descriptor = fileDescriptorFromUc(
+      result,
+      bytes.byteLength,
+      saveAs ? null : currentFile,
+      filename,
+    )
     if (saveAs && currentFile && descriptor.id === currentFile.id) {
       throw new Error('uc.fs.saveFileAs 必须创建并返回新的 nodeId。')
     }
@@ -658,7 +656,7 @@ async function saveHistoryVersion(
       },
       120_000,
     )
-    const descriptor = fileDescriptorFromUc(result, currentFile, currentFile.name)
+    const descriptor = fileDescriptorFromUc(result, bytes.byteLength, currentFile, currentFile.name)
     currentFile = { ...currentFile, ...descriptor, bytes, transport: 'buffer' }
     legacyFiles.set(currentFile.id, currentFile)
     sendOffice({

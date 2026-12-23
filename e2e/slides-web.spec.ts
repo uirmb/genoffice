@@ -1,3 +1,4 @@
+import { odfFixture, openImport, saveImport } from './import-fixtures'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { expect, test, type Frame, type Page } from '@playwright/test'
@@ -127,6 +128,38 @@ test.describe('Slides Web', () => {
     expect(unexpectedDownloads).toEqual([])
   })
 
+  test('inserts a 3D column chart from the ribbon and saves it through the host', async ({
+    page,
+  }) => {
+    test.skip(!hostUrl, 'SLIDES_WEB_HOST_E2E_URL is required for the iframe host flow')
+    await page.goto(hostUrl!)
+    const frame = await slidesFrame(page)
+    await expect
+      .poll(async () => JSON.parse(await slideJson(frame)).length, { timeout: 30000 })
+      .toBe(1)
+    await frame
+      .locator('.ribbon-tab')
+      .filter({ hasText: /^插入$/ })
+      .click()
+    await frame
+      .locator('button.rb-big')
+      .filter({ hasText: /^图表$/ })
+      .click()
+    await frame.locator('.rb-menu button').filter({ hasText: '三维簇状柱形图' }).click()
+    await expect(page.locator('#dirty-state')).toHaveText('dirty')
+    await expect.poll(() => slideJson(frame)).toContain('"kind":"bar3D"')
+    page.once('dialog', (dialog) => dialog.accept('chart.pptx'))
+    await page.locator('#save-button').click()
+    await expect(page.locator('#host-state')).toHaveText('saved', { timeout: 30000 })
+    await expect(page.locator('#dirty-state')).toHaveText('clean')
+    const download = page.waitForEvent('download')
+    await page.locator('#download-button').click()
+    const deck = await openPptx(new Uint8Array(await readFile(await (await download).path())))
+    expect(deck.deck.slides[0]!.elements.find((el) => el.type === 'chart')).toMatchObject({
+      chart: { kind: 'bar', pseudo3D: true },
+    })
+  })
+
   test('creates, opens, edits, saves, versions, exports, switches mode/locale, and exits through the iframe host', async ({
     page,
   }) => {
@@ -244,6 +277,35 @@ test.describe('Slides Web', () => {
     const exitModal = frame.locator('.modal-backdrop')
     await expect(exitModal).toBeVisible()
     await exitModal.locator('.modal-actions button').nth(1).click()
-    await expect(page.locator('#host-state')).toHaveText('close requested')
+    await expect(page.locator('#host-state')).toHaveText('close approved (file-menu)')
   })
+})
+
+test.describe('Slides Web imports', () => {
+  test.skip(!slidesWebUrl, 'Slides Web browser CI only')
+  for (const extension of ['ppt', 'odp']) {
+    test(`imports .${extension} and saves a separate PPTX`, async ({ page }) => {
+      await page.goto(slidesWebUrl!)
+      const bytes =
+        extension === 'ppt'
+          ? await readFile('packages/file-parse/tests/fixtures/legacy-sample.ppt')
+          : await odfFixture('presentation')
+      const marker = extension === 'ppt' ? 'Legacy PPT title' : 'OpenDocument sample'
+      await expect(page.locator('.ribbon-tab-file')).toBeVisible({ timeout: 30000 })
+      await openImport(page, 'deck.' + extension, bytes)
+      await expect
+        .poll(
+          () =>
+            page.evaluate(async () =>
+              JSON.stringify(await (window as any).slidesApi.getRenderSlides()),
+            ),
+          { timeout: 30000 },
+        )
+        .toContain(marker.split(' ')[0]!)
+      const result = await openPptx(
+        new Uint8Array(await readFile(await saveImport(page, 'deck.pptx'))),
+      )
+      expect(JSON.stringify(result.deck.slides)).toContain(marker)
+    })
+  }
 })

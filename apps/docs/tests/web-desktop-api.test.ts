@@ -4,6 +4,8 @@ import { OFFICE_PROTOCOL_VERSION, type HostToEditorMessage } from '@genoffice/of
 import type { EditorIframeBridge } from '@genoffice/web-runtime'
 import { createDocsWebDesktopController } from '../src/web/desktop-api'
 import { installWebHostPolicy } from '../src/web/host-policy'
+import { parseDocx } from '@genoffice/docx-engine'
+import { wordHtmlEncoding } from '../src/web/word-html'
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
@@ -175,6 +177,51 @@ describe('Docs web desktop adapter', () => {
     )
 
     offLanguage()
+    destroy()
+  })
+
+  it('keeps a Host-prebound desktop file bound on the first save of a blank document', async () => {
+    const { controller, emit, saveDocument, host, destroy } = createHarness()
+    const pendingOpen = controller.desktopApi.consumePendingOpenDocx()
+
+    emit({
+      protocol: OFFICE_PROTOCOL_VERSION,
+      type: 'office:new',
+      requestId: 'new-prebound-docx',
+      payload: {
+        kind: 'docx',
+        mode: 'edit',
+        file: {
+          id: 'desktop-docx-1',
+          nodeId: 'desktop-docx-1',
+          parentId: 'desktop-folder',
+          name: '桌面新建文档.docx',
+          mimeType: DOCX_MIME,
+          size: 0,
+          version: null,
+          transport: 'buffer',
+        },
+      },
+    })
+
+    expect(await pendingOpen).toBeNull()
+    expect(host.setTitle).toHaveBeenLastCalledWith('桌面新建文档.docx')
+
+    await controller.desktopApi.saveDocxNew('Untitled.docx', bytesOf('draft'))
+
+    expect(saveDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'save',
+        newDocument: false,
+        baseVersion: null,
+        file: expect.objectContaining({
+          id: 'desktop-docx-1',
+          nodeId: 'desktop-docx-1',
+          name: '桌面新建文档.docx',
+        }),
+      }),
+    )
+
     destroy()
   })
 
@@ -413,5 +460,203 @@ describe('Docs web desktop adapter', () => {
     })
 
     destroy()
+  })
+})
+
+describe('Word imports in UC', () => {
+  const wordHtml =
+    '\uFEFF<html xmlns:v="urn:schemas-microsoft-com:vml"\n' +
+    ' xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8">' +
+    '<style>body { color:red }</style></head><body><table border="0">' +
+    '<tr><td width="120" rowspan="2" style="background:#eaeaea"><p><b><span style="font-size:10pt">技能</span></b></p></td><td width="360">文档</td></tr>' +
+    '<tr><td>测试</td></tr><tr><td colspan="2">备注</td></tr></table>' +
+    '<script>document.title="Injected"</script><img src="https://example.invalid/photo"></body></html>'
+
+  it('opens a Word HTML .doc as a detached DOCX with editable merged cells', async () => {
+    const { controller, emit, initialFile, host, destroy } = createHarness()
+    try {
+      const api = controller.desktopApi
+      const pending = api.consumePendingOpenDocx()
+      const bytes = bytesOf(wordHtml)
+      emit({
+        protocol: OFFICE_PROTOCOL_VERSION,
+        type: 'office:init',
+        requestId: 'html-doc',
+        payload: {
+          kind: 'docx',
+          mode: 'edit',
+          file: { ...initialFile, name: 'export.DOC', bytes, size: bytes.byteLength },
+        },
+      })
+      const opened = await pending
+      expect(opened).toMatchObject({ name: 'export.docx', importedCopy: true })
+      const doc = await parseDocx(new Uint8Array(opened!.data))
+      const table = doc.blocks.find((block) => block.table)?.table
+      expect(table?.rows.map((row) => row.map((c) => c.paras.join('')))).toEqual([
+        ['技能', '文档'],
+        ['', '测试'],
+        ['备注'],
+      ])
+      expect(table?.rows[0][0].vMerge).toBe('restart')
+      expect(table?.rows[0][0].fill).toBe('EAEAEA')
+      expect(table?.rows[0][0].richParas?.[0].runs[0]).toMatchObject({
+        sizeHalfPoints: 20,
+        bold: true,
+      })
+      expect(table?.rows[1][0].vMerge).toBe('continue')
+      expect(table?.rows[2][0].colSpan).toBe(2)
+      expect(table?.colWidthsPct).toEqual([25, 75])
+      expect(JSON.stringify(doc.blocks)).not.toMatch(/Injected|example\.invalid/)
+      expect(await api.confirmOpenDocx!(opened!.selectionId!)).toEqual({ ok: true })
+      expect(host.setTitle).toHaveBeenCalledWith('export.docx')
+      expect(host.confirmDocumentOpened).not.toHaveBeenCalled()
+      expect(new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes)).toBe(wordHtml)
+    } finally {
+      destroy()
+    }
+  })
+
+  it('rejects a failed startup import instead of opening a new blank document', async () => {
+    const { controller, emit, initialFile, host, send, destroy } = createHarness()
+    try {
+      const pending = controller.desktopApi.consumePendingOpenDocx()
+      const bytes = bytesOf('<script>ignored</script>')
+      emit({
+        protocol: OFFICE_PROTOCOL_VERSION,
+        type: 'office:init',
+        requestId: 'failed-import',
+        payload: {
+          kind: 'docx',
+          mode: 'edit',
+          file: { ...initialFile, name: 'empty.html', bytes, size: bytes.byteLength },
+        },
+      })
+      await expect(pending).rejects.toThrow('No readable')
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'office:error',
+          payload: expect.objectContaining({ code: 'OPEN_FAILED' }),
+        }),
+      )
+      expect(host.setTitle).not.toHaveBeenCalled()
+      expect(host.saveDocument).not.toHaveBeenCalled()
+    } finally {
+      destroy()
+    }
+  })
+
+  it('requires Word HTML markers and respects BOM and legacy encoding declarations', () => {
+    for (const sample of [
+      '',
+      'PK\u0003\u0004zip',
+      '{\\rtf1}',
+      '<html><head><title>Login</title></head></html>',
+      '<p>Not Word</p>',
+    ]) {
+      expect(wordHtmlEncoding(bytesOf(sample))).toBeUndefined()
+    }
+    expect(
+      wordHtmlEncoding(new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).buffer),
+    ).toBeUndefined()
+    const text =
+      '<!DOCTYPE html><HTML><META NAME="Generator" CONTENT="Microsoft Word 16"><meta charset=gbk>'
+    expect(wordHtmlEncoding(bytesOf(text))).toBe('gbk')
+    expect(wordHtmlEncoding(bytesOf('\uFEFF' + text))).toBe('utf-8')
+    expect(wordHtmlEncoding(Uint8Array.from(Buffer.from('\uFEFF' + text, 'utf16le')).buffer)).toBe(
+      'utf-16le',
+    )
+  })
+
+  it.each([
+    ['source.HTML', '<p>Imported</p>'],
+    ['source.DOC', wordHtml],
+  ])(
+    'releases %s, retries a cancelled copy and binds only the saved node',
+    async (name, content) => {
+      let cancelled = true
+      const { controller, host, saveDocument, initialFile, destroy } = createHarness(
+        async (input) => {
+          if (cancelled) return { ok: false, code: 'CANCELLED', error: 'cancelled' }
+          return { ok: true, file: { ...input.file, id: 'copy', nodeId: 'copy', version: 'v2' } }
+        },
+      )
+      try {
+        const api = controller.desktopApi
+        const bytes = bytesOf(content)
+        vi.mocked(host.pickDocument!).mockResolvedValueOnce({
+          status: 'selected',
+          selectionId: 'selection',
+          file: {
+            ...initialFile,
+            nodeId: 'source',
+            parentId: 'home',
+            tenantId: 'tenant',
+            name,
+            bytes,
+            size: bytes.byteLength,
+          },
+        })
+        const opened = await api.openDocx()
+        expect(opened).toMatchObject({ importedCopy: true, name: 'source.docx' })
+        expect(await api.confirmOpenDocx!(opened!.selectionId!)).toEqual({ ok: true })
+        expect(host.confirmDocumentOpened).not.toHaveBeenCalled()
+        expect(host.releasePickedDocument).toHaveBeenCalledExactlyOnceWith('selection')
+        expect(await api.saveHistoryVersion!('source.docx', opened!.data)).toMatchObject({
+          ok: false,
+        })
+        expect(await api.saveDocx(opened!.path, opened!.data)).toMatchObject({ ok: false })
+        cancelled = false
+        await api.saveDocx(opened!.path, opened!.data)
+        await api.saveDocx(opened!.path, opened!.data)
+        for (const [input] of saveDocument.mock.calls.slice(0, 2)) {
+          expect(input).toMatchObject({
+            mode: 'saveAs',
+            newDocument: true,
+            baseVersion: null,
+            file: { name: 'source.docx', version: null },
+          })
+          expect(input.file.id).not.toBe(initialFile.id)
+          for (const key of ['nodeId', 'tenantId', 'parentId'])
+            expect(input.file).not.toHaveProperty(key)
+        }
+        expect(saveDocument.mock.calls[2]![0]).toMatchObject({
+          mode: 'save',
+          newDocument: false,
+          baseVersion: 'v2',
+          file: { id: 'copy', nodeId: 'copy' },
+        })
+      } finally {
+        destroy()
+      }
+    },
+  )
+  it('keeps the original document when an import has no readable content', async () => {
+    const { controller, emit, host, initialFile, destroy, saveDocument } = createHarness()
+    try {
+      const api = controller.desktopApi
+      const pending = api.consumePendingOpenDocx()
+      emit({
+        protocol: OFFICE_PROTOCOL_VERSION,
+        type: 'office:init',
+        requestId: 'init',
+        payload: { kind: 'docx', mode: 'edit', file: initialFile },
+      })
+      const original = await pending
+      vi.mocked(host.pickDocument!).mockResolvedValueOnce({
+        status: 'selected',
+        selectionId: 'bad',
+        file: { ...initialFile, name: 'empty.html', bytes: bytesOf('<script>alert(1)</script>') },
+      })
+      await expect(api.openDocx()).rejects.toThrow('No readable')
+      expect(host.releasePickedDocument).toHaveBeenCalledExactlyOnceWith('bad')
+      await api.saveDocx(original!.path, original!.data)
+      expect(saveDocument.mock.calls[0]![0]).toMatchObject({
+        mode: 'save',
+        baseVersion: 'v1',
+        file: { id: initialFile.id },
+      })
+    } finally {
+      destroy()
+    }
   })
 })

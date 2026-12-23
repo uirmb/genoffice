@@ -2,7 +2,7 @@ name: Sheets Web Bundle Audit
 
 on:
   pull_request:
-    branches: [main, agent/ppt-web-foundation]
+    branches: [main, agent/ppt-web-foundation, web/develop]
   workflow_dispatch:
 
 permissions:

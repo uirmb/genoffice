@@ -44,9 +44,9 @@ async function createWorkbookBase64(): Promise<string> {
 </worksheet>`,
   }
   for (const [path, content] of Object.entries(parts)) zip.file(path, content)
-  return Buffer.from(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })).toString(
-    'base64',
-  )
+  return Buffer.from(
+    await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }),
+  ).toString('base64')
 }
 
 const emptySaveRequest = {
@@ -97,14 +97,13 @@ test.describe('UC Web OS XLSX Host', () => {
         }
 
         const state = {
-          calls: [] as Array<{ method: string; writeMode?: string; filename?: string }>,
+          calls: [] as Array<{ method: string; baseVersion?: string; suggestedName?: string }>,
           saves: [] as Array<{
             filename: string
             writeMode: string
             nodeId: string
             base64: string
           }>,
-          lastWriteMode: 'selected' as 'selected' | 'result',
           selectedVersion: 'source-v1',
         }
         ;(window as typeof window & { __ucMock?: typeof state }).__ucMock = state
@@ -118,8 +117,8 @@ test.describe('UC Web OS XLSX Host', () => {
               const params = message.params || {}
               state.calls.push({
                 method: message.method,
-                ...(params.writeMode ? { writeMode: params.writeMode } : {}),
-                ...(params.filename ? { filename: params.filename } : {}),
+                baseVersion: params.baseVersion,
+                suggestedName: params.suggestedName,
               })
 
               let result: unknown
@@ -138,24 +137,10 @@ test.describe('UC Web OS XLSX Host', () => {
                     },
                   }
                   break
-                case 'uc.fs.requestSelectedFileAccess':
-                  state.lastWriteMode = params.writeMode
-                  result =
-                    params.writeMode === 'result'
-                      ? {
-                          nodeId: 'node-source',
-                          resultNodeId: 'node-copy',
-                          filename: params.filename,
-                          version: 'copy-v1',
-                        }
-                      : {
-                          nodeId: 'node-source',
-                          filename: params.filename,
-                          version: state.selectedVersion,
-                        }
-                  break
-                case 'uc.fs.readSelectedFile':
+                case 'uc.fs.readCurrentFile':
                   result = {
+                    nodeId: 'node-source',
+                    version: state.selectedVersion,
                     blob: new Blob([decodeBase64(sourceBase64)], {
                       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     }),
@@ -164,29 +149,23 @@ test.describe('UC Web OS XLSX Host', () => {
                       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                   }
                   break
-                case 'uc.fs.pickSaveDestination':
-                  result = {
-                    cancelled: false,
-                    filename: 'uc-copy.xlsx',
-                    folderName: 'Documents',
+                case 'uc.fs.saveCurrentFile':
+                case 'uc.fs.saveFileAs': {
+                  const copy = message.method === 'uc.fs.saveFileAs'
+                  if (!copy && params.baseVersion !== state.selectedVersion) {
+                    throw new Error('VERSION_CONFLICT')
                   }
-                  break
-                case 'uc.fs.saveResultFile': {
-                  const blob = params.blob as Blob
-                  const bytes = new Uint8Array(await blob.arrayBuffer())
-                  const nodeId = state.lastWriteMode === 'result' ? 'node-copy' : 'node-source'
+                  const bytes = new Uint8Array(await (params.blob as Blob).arrayBuffer())
+                  const nodeId = copy ? 'node-copy' : 'node-source'
+                  const filename = copy ? 'uc-copy.xlsx' : params.filename
                   state.saves.push({
-                    filename: params.filename,
-                    writeMode: state.lastWriteMode,
+                    filename,
+                    writeMode: copy ? 'result' : 'selected',
                     nodeId,
                     base64: encodeBase64(bytes),
                   })
-                  if (state.lastWriteMode === 'selected') state.selectedVersion = 'source-v2'
-                  result = {
-                    nodeId,
-                    filename: params.filename,
-                    version: state.lastWriteMode === 'result' ? 'copy-v1' : state.selectedVersion,
-                  }
+                  if (!copy) state.selectedVersion = 'source-v2'
+                  result = { nodeId, filename, version: copy ? 'copy-v1' : state.selectedVersion }
                   break
                 }
                 default:
@@ -209,6 +188,10 @@ test.describe('UC Web OS XLSX Host', () => {
                   id: message.id,
                   pluginId: message.pluginId,
                   error: {
+                    code:
+                      error instanceof Error && error.message === 'VERSION_CONFLICT'
+                        ? 'VERSION_CONFLICT'
+                        : 'UC_RPC_FAILED',
                     message: error instanceof Error ? error.message : String(error),
                   },
                 },
@@ -279,9 +262,8 @@ test.describe('UC Web OS XLSX Host', () => {
       expect.arrayContaining([
         'uc.ready',
         'uc.host.getLaunchParams',
-        'uc.fs.requestSelectedFileAccess',
-        'uc.fs.readSelectedFile',
-        'uc.fs.saveResultFile',
+        'uc.fs.readCurrentFile',
+        'uc.fs.saveCurrentFile',
       ]),
     )
     expect(firstMock.saves).toHaveLength(1)
@@ -336,7 +318,11 @@ test.describe('UC Web OS XLSX Host', () => {
       return { calls: state.calls, saves: state.saves }
     })
     expect(conflictMock.saves).toHaveLength(1)
-    expect(conflictMock.calls.filter((call: any) => call.method === 'uc.fs.saveResultFile')).toHaveLength(1)
+    expect(
+      conflictMock.calls
+        .filter((call: any) => call.method === 'uc.fs.saveCurrentFile')
+        .map((call: any) => call.baseVersion),
+    ).toEqual(['source-v1', 'source-v2'])
 
     const saveAs = await editorFrame.locator('body').evaluate(
       async (_body, payload) => {
@@ -351,6 +337,7 @@ test.describe('UC Web OS XLSX Host', () => {
       { sessionId: firstSave.file.sessionId, empty: emptySaveRequest },
     )
     expect(saveAs.canceled).toBe(false)
+    expect(saveAs.file.name).toBe('uc-copy.xlsx')
 
     const finalMock = await page.evaluate(() => {
       const state = (window as typeof window & { __ucMock: any }).__ucMock
@@ -364,12 +351,7 @@ test.describe('UC Web OS XLSX Host', () => {
     })
     expect(finalMock.calls).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ method: 'uc.fs.pickSaveDestination' }),
-        expect.objectContaining({
-          method: 'uc.fs.requestSelectedFileAccess',
-          writeMode: 'result',
-          filename: 'uc-copy.xlsx',
-        }),
+        expect.objectContaining({ method: 'uc.fs.saveFileAs', suggestedName: 'uc-source.xlsx' }),
       ]),
     )
 

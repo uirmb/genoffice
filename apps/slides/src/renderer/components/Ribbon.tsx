@@ -470,7 +470,11 @@ const CHART_STYLE_PRESETS: ChartStylePreset[] = [
 function chartPresetActive(info: ChartStyleInfo | null | undefined, p: ChartStylePreset): boolean {
   if (!info) return false
   const s = p.style
-  const barKind = info.kind === 'bar' || info.kind === 'barStacked' || info.kind === 'comboBarLine'
+  const barKind =
+    info.kind === 'bar' ||
+    info.kind === 'bar3D' ||
+    info.kind === 'barStacked' ||
+    info.kind === 'comboBarLine'
   return (
     info.legendPos === s.legendPos &&
     info.dataLabels === s.dataLabels &&
@@ -505,7 +509,7 @@ function ChartStyleThumb({
   const family =
     kind === 'line' || kind === 'area' || kind === 'scatter' || kind === 'radar'
       ? 'line'
-      : kind === 'pie' || kind === 'doughnut'
+      : kind === 'pie' || kind === 'pie3D' || kind === 'doughnut'
         ? 'pie'
         : 'bar'
   if (style.gridlines && family !== 'pie') {
@@ -723,6 +727,7 @@ export function Ribbon({
   hasDoc,
   deckEmpty,
   dirty,
+  saving = false,
   editing,
   autoSave,
   onAutoSaveChange,
@@ -1340,17 +1345,22 @@ export function Ribbon({
                 </button>
                 <button
                   className="file-menu-save"
-                  disabled={!dirty}
+                  disabled={!dirty || saving}
+                  aria-busy={saving}
                   onClick={() => {
                     setFileOpen(false)
                     onSave()
                   }}
                 >
-                  {t('ribbonFileSave')} <span className="file-menu-key">Ctrl+S</span>
+                  <span className="save-menu-label">
+                    {saving && <span className="save-loading-spinner" aria-hidden="true" />}
+                    {t('ribbonFileSave')}
+                  </span>
+                  <span className="file-menu-key">Ctrl+S</span>
                 </button>
                 <button
                   className="file-menu-save-as"
-                  disabled={!hasDoc}
+                  disabled={!hasDoc || saving}
                   onClick={() => {
                     setFileOpen(false)
                     onSaveAs()
@@ -1427,8 +1437,18 @@ export function Ribbon({
             )}
           </div>
         )}
-        <button className="qa-btn" title={t('ribbonSaveTip')} disabled={!dirty} onClick={onSave}>
-          <IconSave size={16} />
+        <button
+          className="qa-btn"
+          title={t('ribbonSaveTip')}
+          disabled={!dirty || saving}
+          aria-busy={saving}
+          onClick={onSave}
+        >
+          {saving ? (
+            <span className="save-loading-spinner" aria-hidden="true" />
+          ) : (
+            <IconSave size={16} />
+          )}
         </button>
         {/* onMouseDown+preventDefault like the format buttons: keep contentEditable focus so undo/redo reaches
             the active text edit. onClick with detail===0 covers keyboard activation (Enter/Space emit only click). */}

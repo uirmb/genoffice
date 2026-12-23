@@ -33,6 +33,7 @@ export { AI_PROVIDERS } from '@genoffice/ai-provider'
 export type { AgentToolCall, AgentToolDef } from '@genoffice/agent-core'
 
 export interface OpenResult {
+  importedCopy?: boolean
   path: string
   slides: RenderSlide[]
   /** Slide page size in EMU */
@@ -756,6 +757,8 @@ export interface AddChartOp {
   kind:
     | 'bar'
     | 'barStacked'
+    | 'bar3D'
+    | 'pie3D'
     | 'barPercentStacked'
     | 'barH'
     | 'line'
@@ -861,6 +864,8 @@ export interface EditChartOp {
   kind?:
     | 'bar'
     | 'barStacked'
+    | 'bar3D'
+    | 'pie3D'
     | 'barPercentStacked'
     | 'barH'
     | 'line'
@@ -990,6 +995,8 @@ export interface SlidesApi {
   onHostEditorModeChanged?: (handler: (mode: 'view' | 'edit') => void) => () => void
   /** Web Host dirty-state mirror. */
   reportDirtyChange?: (dirty: boolean) => void
+  /** Web controller edits and host saves also change dirty state outside React. */
+  onDirtyChanged?: (handler: (dirty: boolean) => void) => () => void
   openPptx: (fitWidthPx: number) => Promise<OpenResult | null>
   openPptxPath: (path: string, fitWidthPx: number) => Promise<OpenResult | null>
   consumePendingOpen: (fitWidthPx: number) => Promise<OpenResult | null>

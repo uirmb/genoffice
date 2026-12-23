@@ -1,3 +1,4 @@
+import { importedCopy, runImportWorker } from '@genoffice/web-runtime'
 import { normalizeLang, type Lang } from '@genoffice/i18n'
 import type {
   OfficeFile,
@@ -9,6 +10,9 @@ import type {
 import { OFFICE_PROTOCOL_VERSION, type HostToEditorMessage } from '@genoffice/office-protocol'
 import {
   addElement,
+  addChart,
+  editChartElement,
+  getChartElementData,
   addPicture,
   addSection,
   builtinLayoutInfos,
@@ -58,7 +62,9 @@ import {
   collectParagraphFormatPatches,
   levelsChanged,
 } from '../main/edit-text'
-import type { MenuCommand, OpenResult, SlidesApi } from '../shared/ipc'
+import { CHART_COLOR_SCHEMES, chartColorSchemes } from '../shared/chart-colors'
+import { tMain } from '../main/i18n-main'
+import type { AddChartOp, EditChartOp, MenuCommand, OpenResult, SlidesApi } from '../shared/ipc'
 
 const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 const IMAGE_MIMES = [
@@ -70,7 +76,17 @@ const IMAGE_MIMES = [
   'image/svg+xml',
 ] as const
 
+const isImport = (file: OfficeFile) => /\.(ppt|odp|otp)$/i.test(file.name)
+async function convertCopy(file: OfficeFile) {
+  if (file.bytes.byteLength > 64 * 1024 * 1024) throw new Error('Import exceeds 64 MiB.')
+  const bytes = await runImportWorker(
+    new Worker(new URL('./import.worker.ts', import.meta.url), { type: 'module' }),
+    file,
+  )
+  return importedCopy(file, bytes, 'pptx', PPTX_MIME)
+}
 interface WebSession {
+  imported?: boolean
   opened: OpenedPptx
   fitWidthPx: number
   undoStack: Uint8Array[]
@@ -106,6 +122,7 @@ function mimeForPath(path: string): string {
   if (ext === 'gif') return 'image/gif'
   if (ext === 'bmp') return 'image/bmp'
   if (ext === 'webp') return 'image/webp'
+  if (ext === 'emf' || ext === 'wmf') return `image/x-${ext}`
   if (ext === 'svg') return 'image/svg+xml'
   return 'application/octet-stream'
 }
@@ -205,6 +222,7 @@ export function createSlidesWebController(
 ): SlidesWebController {
   let session: WebSession | null = null
   let currentFile: OfficeFileDescriptor | null = null
+  let pendingNewFile: OfficeFileDescriptor | null = null
   let currentLang: Lang = normalizeLang(document.documentElement.lang || navigator.language || 'en')
   let mode: 'view' | 'edit' = 'edit'
   let dirty = false
@@ -216,6 +234,7 @@ export function createSlidesWebController(
   let pendingHostCloseRequest: { requestId: string; reason: 'window-close' } | null = null
 
   const languageHandlers = new Set<(lang: Lang) => void>()
+  const dirtyHandlers = new Set<(dirty: boolean) => void>()
   const modeHandlers = new Set<(mode: 'view' | 'edit') => void>()
   const menuHandlers = new Set<(command: MenuCommand) => void>()
   const openedHandlers = new Set<(result: OpenResult) => void>()
@@ -225,6 +244,7 @@ export function createSlidesWebController(
   const setDirtyState = (next: boolean) => {
     if (dirty === next) return
     dirty = next
+    for (const handler of dirtyHandlers) handler(next)
     host.setDirty(next)
   }
 
@@ -247,6 +267,7 @@ export function createSlidesWebController(
   const openResult = (): OpenResult | null => {
     if (!session) return null
     return {
+      ...(session.imported && mode === 'edit' ? { importedCopy: true } : {}),
       path: currentFile ? virtualPath(currentFile) : '',
       slides: buildAllSlides(session.opened, session.fitWidthPx),
       size: { ...session.opened.deck.size },
@@ -257,9 +278,11 @@ export function createSlidesWebController(
     bytes: ArrayBuffer,
     fitWidthPx: number,
     file: OfficeFileDescriptor | null,
+    imported = false,
   ): Promise<OpenResult> => {
     const opened = await openPptx(new Uint8Array(bytes))
     session = {
+      imported,
       opened,
       fitWidthPx,
       undoStack: [],
@@ -268,20 +291,37 @@ export function createSlidesWebController(
     }
     currentFile = file ? { ...file, size: bytes.byteLength } : null
     lastFitWidthPx = fitWidthPx
-    setDirtyState(false)
+    setDirtyState(imported && mode === 'edit')
     host.setTitle(currentFile?.name ?? 'Untitled Presentation')
     return openResult()!
   }
 
-  const openOfficeFile = async (file: OfficeFile, fitWidthPx: number): Promise<OpenResult> =>
-    replaceOpenedFromBytes(file.bytes.slice(0), fitWidthPx, officeDescriptor(file, PPTX_MIME))
+  const openOfficeFile = async (file: OfficeFile, fitWidthPx: number): Promise<OpenResult> => {
+    const imported = isImport(file)
+    const target = imported ? await convertCopy(file) : file
+    return replaceOpenedFromBytes(
+      target.bytes.slice(0),
+      fitWidthPx,
+      officeDescriptor(target, PPTX_MIME),
+      imported,
+    )
+  }
 
   const openSelected = async (fitWidthPx: number): Promise<OpenResult | null> => {
     if (host.pickDocument && host.confirmDocumentOpened && host.releasePickedDocument) {
-      const picked = await host.pickDocument({ accept: [PPTX_MIME, '.pptx'] })
+      const picked = await host.pickDocument({
+        accept: [PPTX_MIME, '.pptx', '.ppt', '.odp', '.otp'],
+      })
       if (picked.status === 'cancelled') return null
       if (picked.status === 'failed') throw hostPickerFailure(picked.code, picked.error)
 
+      if (isImport(picked.file)) {
+        try {
+          return await openOfficeFile(picked.file, fitWidthPx)
+        } finally {
+          await host.releasePickedDocument(picked.selectionId)
+        }
+      }
       let bound = false
       try {
         const opened = await openPptx(new Uint8Array(picked.file.bytes))
@@ -323,7 +363,7 @@ export function createSlidesWebController(
     // Compatibility only for older custom hosts.
     const selected = await host.pickFile({
       multiple: false,
-      accept: [PPTX_MIME, '.pptx'],
+      accept: [PPTX_MIME, '.pptx', '.ppt', '.odp', '.otp'],
       mode: 'file',
     })
     if (!selected?.[0]) return null
@@ -373,7 +413,7 @@ export function createSlidesWebController(
     if (mode === 'view') return { ok: false, error: 'The presentation is read-only.' }
 
     const bytes = await savePptx(session.opened)
-    const newDocument = currentFile === null
+    const newDocument = currentFile === null || !!session.imported
     const fallback: OfficeFileDescriptor = currentFile ?? {
       id: `new:${Date.now()}`,
       name: safeName(defaultName, 'Untitled.pptx'),
@@ -393,7 +433,7 @@ export function createSlidesWebController(
       file,
       bytes: bytesToArrayBuffer(bytes),
       baseVersion: currentFile?.version ?? null,
-      mode: saveMode,
+      mode: session.imported ? 'saveAs' : saveMode,
       newDocument: newDocument || undefined,
     }
 
@@ -414,6 +454,7 @@ export function createSlidesWebController(
         mimeType: result.file.mimeType || PPTX_MIME,
         size: bytes.byteLength,
       }
+      session.imported = false
       commitSaved(session.opened)
       session.undoStack = []
       session.redoStack = []
@@ -428,7 +469,7 @@ export function createSlidesWebController(
   }
 
   const saveHistoryVersion = async (): Promise<{ ok: boolean; error?: string }> => {
-    if (!session || !currentFile) {
+    if (!session || !currentFile || session.imported) {
       return { ok: false, error: 'Save the new presentation before creating history.' }
     }
     if (!host.saveHistoryVersion) {
@@ -484,6 +525,26 @@ export function createSlidesWebController(
     return (px: number) => Math.round((px / scale) * EMU_PER_PX_96)
   }
 
+  const chartSchemes = (opened: OpenedPptx) =>
+    chartColorSchemes(opened, (key, params) => tMain(currentLang, key, params))
+
+  // Snapshot before mutating. A rejected chart edit must not clear redo or
+  // attach history to a new presentation opened while compression was pending.
+  const changeChart = async <T>(mutate: (active: WebSession) => T | null): Promise<T | null> => {
+    if (mode !== 'edit' || !session) return null
+    const active = session
+    const opened = active.opened
+    const bytes = await snapshot()
+    if (!bytes || session !== active || active.opened !== opened || mode !== 'edit') return null
+    const result = mutate(active)
+    if (!result) return null
+    active.undoStack.push(bytes)
+    if (active.undoStack.length > 50) active.undoStack.shift()
+    active.redoStack = []
+    setDirtyState(true)
+    return result
+  }
+
   const explicit: Record<PropertyKey, unknown> = {
     getLanguage: async () => currentLang,
     onLanguageChanged: (handler: (lang: Lang) => void) => {
@@ -494,6 +555,10 @@ export function createSlidesWebController(
     onHostEditorModeChanged: (handler: (next: 'view' | 'edit') => void) => {
       modeHandlers.add(handler)
       return () => modeHandlers.delete(handler)
+    },
+    onDirtyChanged: (handler: (dirty: boolean) => void) => {
+      dirtyHandlers.add(handler)
+      return () => dirtyHandlers.delete(handler)
     },
     reportDirtyChange: (next: boolean) => setDirtyState(next),
     openPptx: (fitWidthPx: number) => openSelected(fitWidthPx),
@@ -519,8 +584,10 @@ export function createSlidesWebController(
       })
     },
     newBlank: async (fitWidthPx: number) => {
+      const file = pendingNewFile
+      pendingNewFile = null
       const bytes = await createBlankPptx()
-      const result = await replaceOpenedFromBytes(bytesToArrayBuffer(bytes), fitWidthPx, null)
+      const result = await replaceOpenedFromBytes(bytesToArrayBuffer(bytes), fitWidthPx, file)
       if (!session) return result
 
       // PowerPoint starts a new presentation with an editable Title Slide rather
@@ -1111,8 +1178,51 @@ export function createSlidesWebController(
     nativeClipboard: async (op: 'cut' | 'copy' | 'paste') => document.execCommand(op),
     beginHistoryBatch: async () => false,
     endHistoryBatch: async () => null,
-    getChartColorSchemes: async () => null,
-    getChartData: async () => null,
+    getChartColorSchemes: async () => (session ? chartSchemes(session.opened) : null),
+    getChartData: async (index: number, sourceId: string) => {
+      const slide = requireSlide(index)
+      return slide ? getChartElementData(slide, sourceId) : null
+    },
+    addChart: (op: AddChartOp) =>
+      changeChart((active) => {
+        const toEmu = toEmuFor(op.fitWidthPx)
+        const added = addChart(active.opened, op.slideIndex, {
+          kind: op.kind === 'barH' ? 'bar' : op.kind,
+          ...(op.kind === 'barH' ? { barDir: 'bar' as const } : {}),
+          ...(op.title ? { title: op.title } : {}),
+          categories: op.categories,
+          series: op.series,
+          offset: { x: toEmu(op.xPx), y: toEmu(op.yPx), cx: toEmu(op.wPx), cy: toEmu(op.hPx) },
+        })
+        if (!added) return null
+        active.fitWidthPx = op.fitWidthPx
+        const slide = rebuild(op.slideIndex)
+        return slide ? { slide, sourceId: added.elementId } : null
+      }),
+    editChart: ({ slideIndex, sourceId, kind, colorScheme, ...patch }: EditChartOp) =>
+      changeChart((active) => {
+        const original = requireSlide(slideIndex)
+        if (!original) return null
+        const index = original.elements.findIndex((el) => el.id === sourceId)
+        // Keep imported charts intact. Only editChartElement's native GenOffice
+        // marker permits rebuilding the chart part from a template.
+        const colors = colorScheme
+          ? (chartSchemes(active.opened).find((s) => s.key === colorScheme)?.colors ??
+            CHART_COLOR_SCHEMES[colorScheme])
+          : undefined
+        if (
+          !editChartElement(active.opened, slideIndex, sourceId, {
+            ...patch,
+            ...(kind ? { kind: kind === 'barH' ? 'bar' : kind } : {}),
+            ...(kind === 'barH' ? { barDir: 'bar' as const } : {}),
+            ...(colors ? { colorScheme: colors } : {}),
+          })
+        )
+          return null
+        const fresh = materializeSlide(active.opened, slideIndex)
+        const slide = rebuild(slideIndex)
+        return slide ? { slide, sourceId: fresh?.elements[index]?.id ?? null } : null
+      }),
     getMediaData: async () => null,
     pickExportDir: async () => null,
     pickExportPdfPath: async () => null,
@@ -1162,26 +1272,38 @@ export function createSlidesWebController(
         if (message.payload.kind !== 'pptx') return
         setMode(message.payload.mode)
         if (message.payload.locale) setLanguage(message.payload.locale)
+        pendingNewFile = null
         const file = message.payload.file
-        void openOfficeFile(file, lastFitWidthPx).then((result) => {
-          if (initialOpenResolve) {
-            const resolve = initialOpenResolve
+        void openOfficeFile(file, lastFitWidthPx)
+          .then((result) => {
+            if (initialOpenResolve) {
+              const resolve = initialOpenResolve
+              initialOpenResolve = null
+              resolve(result)
+            } else {
+              for (const handler of openedHandlers) handler(result)
+            }
+          })
+          .catch((error) => {
+            initialOpenResolve?.(null)
             initialOpenResolve = null
-            resolve(result)
-          } else {
-            for (const handler of openedHandlers) handler(result)
-          }
-        })
+            bridge?.send({
+              protocol: OFFICE_PROTOCOL_VERSION,
+              type: 'office:error',
+              payload: { code: 'OPEN_FAILED', message: String(error) },
+            })
+          })
         break
       }
       case 'office:new': {
         if (message.payload.kind !== 'pptx') return
         setMode(message.payload.mode)
         if (message.payload.locale) setLanguage(message.payload.locale)
-        currentFile = null
+        pendingNewFile = message.payload.file ?? null
+        currentFile = pendingNewFile
         session = null
         setDirtyState(false)
-        host.setTitle('Untitled Presentation')
+        host.setTitle(currentFile?.name ?? 'Untitled Presentation')
         if (initialOpenResolve) {
           const resolve = initialOpenResolve
           initialOpenResolve = null
@@ -1247,6 +1369,7 @@ export function createSlidesWebController(
       initialOpenResolve = null
       languageHandlers.clear()
       modeHandlers.clear()
+      dirtyHandlers.clear()
       menuHandlers.clear()
       openedHandlers.clear()
       renamedHandlers.clear()
@@ -1255,6 +1378,7 @@ export function createSlidesWebController(
       pendingSaveRequestIds.clear()
       session = null
       currentFile = null
+      pendingNewFile = null
       document.documentElement.classList.remove('office-view-mode')
     },
   }

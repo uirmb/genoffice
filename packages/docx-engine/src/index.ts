@@ -1,5 +1,5 @@
 export * from './types'
-export { parseDocx, type ParseExtras } from './parse'
+export { parseDocx, styleRunFormat, type ParseExtras } from './parse'
 export {
   saveDocx,
   findChartWorkbookPath,
@@ -14,6 +14,8 @@ export {
   applyImageWrap,
   buildShapeParagraphXml,
   buildTextboxParagraphXml,
+  type TextboxContentParagraph,
+  buildAnchoredTextboxParagraphXml,
   buildWordArtParagraphXml,
   generateCaptionXml,
   generateIndexFieldXml,
@@ -22,6 +24,7 @@ export {
   generateTableXml,
   generateTocFieldXml,
   mergePPrFormat,
+  mergeRPrModel,
   setPPrChange,
   stripPPrChange,
   patchFieldParagraphXml,
@@ -69,6 +72,8 @@ export {
   BLANK_ORDERED_NUM_ID,
   buildBlankDocx,
   type BlankDocxOptions,
+  BLANK_STYLES_BY_NAME,
+  BLANK_STYLE_ON_TOGGLES_BY_ID,
   type CustomNumberingLevel,
 } from './blank'
 export {
@@ -93,5 +98,14 @@ export {
 export { bibliographyLine, citationText, parseSourcesXml } from './sources'
 export { readThemeColors, readThemeFonts } from './theme'
 export { hashProtectionPassword, verifyProtectionPassword } from './protection'
-export { decodeSymbolChar, decodeSymbolText, isSymbolFont } from './symbol-fonts'
-export { computeListMarkers, formatNumber, type ListItemRef } from './list-markers'
+export { decodeSymbolChar, decodeSymbolText, isSymbolFont, toSymbolPua } from './symbol-fonts'
+export {
+  bulletMarkerScale,
+  computeListMarkerInfos,
+  computeListMarkers,
+  customEnumItems,
+  formatNumber,
+  markerTabAdvance,
+  type ListItemRef,
+  type ListMarkerInfo,
+} from './list-markers'

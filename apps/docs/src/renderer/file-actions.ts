@@ -59,6 +59,7 @@ import { createSaveSerializer } from './save-until-persisted'
 import { checkMissingFonts, collectDocFonts } from './font-check'
 import { defaultEastAsiaFontFor } from './font-list'
 import { hasPrintableHeaderFooter } from './pagination'
+import { showWebOfficeNotification } from '@genoffice/web-runtime'
 import { showToast } from './components/toast-bus'
 
 /** The App state the file actions need; built fresh per call. */
@@ -70,6 +71,7 @@ export interface FileActionContext {
   saveIncompleteRef: { current: boolean }
   pendingMixedExportRef: { current: boolean | string }
   setStatus: (status: string) => void
+  setInitialOpenError: (message: string) => void
   setRecent: (paths: string[]) => void
   setShowAi: (show: boolean) => void
   setDoc: Dispatch<SetStateAction<DocState | null>>
@@ -174,11 +176,36 @@ function resetEditorHistory(editor: Editor): void {
   editor.registerPlugin(history((plugin.spec as { config?: object }).config))
 }
 
+export function reportOpenFailure(
+  ctx: FileActionContext,
+  error: unknown,
+  key: 'appOpenFailed' | 'appNewFailed' = 'appOpenFailed',
+): void {
+  const message = t(key, { error: error instanceof Error ? error.message : String(error) })
+  ctx.setStatus(message)
+  if (!ctx.doc) ctx.setInitialOpenError(message)
+}
+
+export async function openInitialDocument(getContext: () => FileActionContext): Promise<void> {
+  try {
+    const [pending] = await Promise.all([
+      window.desktop.consumePendingOpenDocx(),
+      window.desktop.consumeNewBlankDoc(),
+    ])
+    // Only a successful empty queue means "new". A failed import must never create a blank replacement.
+    if (pending) await loadFile(getContext(), pending)
+    else await newFile(getContext())
+  } catch (error) {
+    reportOpenFailure(getContext(), error)
+  }
+}
+
 export async function loadFile(
   ctx: FileActionContext,
   result: OpenFileResult | null,
 ): Promise<void> {
   if (!result || !ctx.editor) return
+  if (!ctx.doc) ctx.setInitialOpenError('')
   let selectionBound = false
   try {
     const parsed = await parseDocx(new Uint8Array(result.data))
@@ -191,7 +218,7 @@ export async function loadFile(
       const binding = await window.desktop.confirmOpenDocx(result.selectionId)
       if (!binding.ok) {
         await window.desktop.releaseOpenDocx?.(result.selectionId)
-        ctx.setStatus(t('appOpenFailed', { error: binding.error ?? 'File binding failed.' }))
+        reportOpenFailure(ctx, binding.error ?? 'File binding failed.')
         return
       }
       selectionBound = true
@@ -257,7 +284,7 @@ export async function loadFile(
     ctx.setProtection(parsed.protection)
     ctx.setProtectionDirty(false)
     ctx.setCompareResult(null)
-    ctx.dirtyRef.current = false
+    ctx.dirtyRef.current = !!result.importedCopy
     const missing = checkMissingFonts(collectDocFonts(parsed))
     const verticalText = readSections(parsed).some((s) => s.settings.textDirection)
     if (verticalText) {
@@ -277,7 +304,7 @@ export async function loadFile(
     if (result.selectionId && !selectionBound) {
       await window.desktop.releaseOpenDocx?.(result.selectionId).catch(() => {})
     }
-    ctx.setStatus(t('appOpenFailed', { error: String(err) }))
+    reportOpenFailure(ctx, err)
   }
 }
 
@@ -330,7 +357,7 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     ctx.setStatus(t('appNewDocCreated'))
     return true
   } catch (err) {
-    ctx.setStatus(t('appNewFailed', { error: String(err) }))
+    reportOpenFailure(ctx, err, 'appNewFailed')
     return false
   }
 }
@@ -537,6 +564,21 @@ export function noteDocumentSwapped(): void {
   pathlessDocSavedPath = null
 }
 
+function showSaveToast(text: string, kind: 'success' | 'error', saveAs: boolean): void {
+  showToast(text, kind, {
+    code:
+      kind === 'success'
+        ? saveAs
+          ? 'DOCUMENT_SAVE_AS_SUCCEEDED'
+          : 'DOCUMENT_SAVE_SUCCEEDED'
+        : saveAs
+          ? 'DOCUMENT_SAVE_AS_FAILED'
+          : 'DOCUMENT_SAVE_FAILED',
+    operation: saveAs ? 'saveAs' : 'save',
+    dedupeKey: saveAs ? 'document-save-as' : 'document-save',
+  })
+}
+
 export function save(ctx: FileActionContext, saveAs: boolean, auto = false): Promise<boolean> {
   // A save arriving mid-flight waits for the current one instead of failing.
   // Reuse the finished pass only when it left nothing behind — judged by the
@@ -588,7 +630,7 @@ async function saveOnce(ctx: FileActionContext, saveAs: boolean, auto: boolean):
       if (!result.ok) {
         if (result.error) {
           ctx.setStatus(t('appSaveFailed', { error: result.error }))
-          if (!auto) showToast(t('appSaveFailed', { error: result.error }), 'error')
+          if (!auto) showSaveToast(t('appSaveFailed', { error: result.error }), 'error', saveAs)
         }
         return false
       }
@@ -597,14 +639,28 @@ async function saveOnce(ctx: FileActionContext, saveAs: boolean, auto: boolean):
     } else {
       const result = await window.desktop.saveDocx(savedPath, buffer, auto)
       if (!result.ok) {
-        // external-modified: the main process already prompted (or the autosave
-        // deferred to a manual save) — stay dirty, no second dialog/error banner
-        if (result.reason !== 'external-modified') {
-          ctx.setStatus(t('appSaveFailed', { error: result.error ?? '' }))
-          if (!auto) showToast(t('appSaveFailed', { error: result.error ?? '' }), 'error')
+        const failed = t('appSaveFailed', { error: result.error ?? '' })
+        if (result.reason === 'external-modified') {
+          // Electron already owns its conflict prompt. Web runtimes need the same
+          // ownership negotiation as every other notification: standalone shows
+          // locally; UC receives VERSION_CONFLICT only after opting in.
+          if (!auto) {
+            showWebOfficeNotification({
+              level: 'warning',
+              code: 'VERSION_CONFLICT',
+              message: failed,
+              operation: 'save',
+              dedupeKey: 'document-version-conflict',
+            })
+          }
+        } else {
+          ctx.setStatus(failed)
+          if (!auto) showSaveToast(failed, 'error', saveAs)
         }
         return false
       }
+      // The first save after a Web import can bind a different host path.
+      if (result.path) savedPath = result.path
     }
     if (editor.state.doc !== docSnapshot) {
       // The user kept editing while the save was in flight. Replacing the
@@ -719,11 +775,11 @@ async function saveOnce(ctx: FileActionContext, saveAs: boolean, auto: boolean):
     ctx.setStatus(
       auto ? t('appAutoSavedAt', { time: new Date().toLocaleTimeString() }) : t('appSaved'),
     )
-    if (!auto) showToast(t('appSaved'))
+    if (!auto) showSaveToast(t('appSaved'), 'success', saveAs)
     return true
   } catch (err) {
     ctx.setStatus(t('appSaveFailed', { error: String(err) }))
-    if (!auto) showToast(t('appSaveFailed', { error: String(err) }), 'error')
+    if (!auto) showSaveToast(t('appSaveFailed', { error: String(err) }), 'error', saveAs)
     return false
   } finally {
     ctx.saveInFlightRef.current = false

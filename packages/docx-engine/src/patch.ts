@@ -1,10 +1,17 @@
 import JSZip from 'jszip'
-import { applyImageWrap, generateParagraphXml, inlineRunsXml, splitXmlChildren } from './generate'
+import {
+  applyImageWrap,
+  generateParagraphXml,
+  inlineRunsXml,
+  mergePPrFormat,
+  splitXmlChildren,
+} from './generate'
 import {
   NOTE_CONTENT_TYPE,
   NOTE_PART_PATH,
   NOTE_REL_TYPE,
   buildNotesXml,
+  rootAttributes,
   type NoteKind,
 } from './notes'
 import {
@@ -16,6 +23,7 @@ import {
   stripInkRuns,
 } from './ink'
 import { assertZipWithinLimits, type ParseExtras } from './parse'
+import { loadDocxZip } from './zip-load'
 import { BLANK_NUMBERING_XML, abstractNumXml, type CustomNumberingLevel } from './blank'
 import { applyPageNumType, applySectionSettings, applySectionStartType } from './section'
 import {
@@ -48,7 +56,7 @@ import type {
   ThemeColors,
   ThemeFonts,
 } from './types'
-import { TOTAL_PAGES_MARK } from './types'
+import { PAGE_MARK, TOTAL_PAGES_MARK } from './types'
 import { patchParagraphTexts } from './text-patch'
 import { WATERMARK_NS, watermarkParagraphXml } from './watermark'
 import { escapeXmlAttr, escapeXmlText } from './xml-utils'
@@ -61,10 +69,18 @@ export type SaveBlock = (
   | { kind: 'generated'; block: GeneratedBlock }
   /** self-contained OOXML fragment created by the editor (e.g. a new table);
    *  docxIndex marks the source block (kept when a section-break paragraph is
-   *  rewritten, used to inject per-section header references) */
-  | { kind: 'xml'; xml: string; docxIndex?: number }
+   *  rewritten, used to inject per-section header references); replaceImage
+   *  swaps the fragment's picture bytes in place (new media part, a:blip
+   *  re-pointed) so crop/background-removal keep the original drawing XML */
+  | {
+      kind: 'xml'
+      xml: string
+      docxIndex?: number
+      replaceImage?: { base64: string; mime: NewImage['mime'] }
+    }
   /** a new inline image; bytes become word/media/... + relationship */
   | { kind: 'image'; image: NewImage }
+  | { kind: 'images'; images: NewImage[] }
   /** a new embedded chart; data becomes word/charts/chartN.xml + relationship */
   | { kind: 'chart'; chart: NewChart; extentPx?: { w: number; h: number } }
 ) & {
@@ -276,7 +292,7 @@ export async function findChartWorkbookPath(
   chartPath: string,
 ): Promise<string | null> {
   try {
-    const zip = await JSZip.loadAsync(docxBytes)
+    const zip = await loadDocxZip(docxBytes)
     // chart path: word/charts/chart1.xml → rels: word/charts/_rels/chart1.xml.rels
     const dir = chartPath.substring(0, chartPath.lastIndexOf('/'))
     const file = chartPath.substring(chartPath.lastIndexOf('/') + 1)
@@ -305,7 +321,7 @@ export async function readDocxPartBase64(
   path: string,
 ): Promise<string | null> {
   try {
-    const zip = await JSZip.loadAsync(docxBytes)
+    const zip = await loadDocxZip(docxBytes)
     const file = zip.file(path)
     if (!file) return null
     const bytes = await file.async('uint8array')
@@ -391,7 +407,7 @@ export async function saveDocx(
     (options.partBinary === undefined || Object.keys(options.partBinary).length === 0)
   if (isUnchanged) return originalBytes
 
-  const zip = await JSZip.loadAsync(originalBytes)
+  const zip = await loadDocxZip(originalBytes)
   assertZipWithinLimits(zip)
 
   // Relationship allocation for newly created hyperlinks and images.
@@ -421,7 +437,8 @@ export async function saveDocx(
   const newMedia: Array<{ path: string; base64: string }> = []
   const usedExtensions = new Set<string>()
   let imageSeq = nextImageSeq(zip)
-  const embedImage = (image: NewImage): string => {
+  /** Land image bytes as a media part + relationship; returns the new rId. */
+  const embedImageMedia = (image: { base64: string; mime: NewImage['mime'] }): string => {
     const ext = IMAGE_EXT[image.mime]
     const mediaPath = `word/media/aidocs${imageSeq++}.${ext}`
     const rId = `rId${nextRelNum++}`
@@ -433,24 +450,50 @@ export async function saveDocx(
     })
     newMedia.push({ path: mediaPath, base64: image.base64 })
     usedExtensions.add(ext)
+    return rId
+  }
+  const embedImage = (image: NewImage): string => {
+    const rId = embedImageMedia(image)
     const cx = Math.max(1, Math.round(image.widthPx * EMU_PER_PX))
     const cy = Math.max(1, Math.round(image.heightPx * EMU_PER_PX))
+    // Word lays the drawing out against the unrotated wp:extent plus
+    // wp:effectExtent: a rotated non-square picture needs the bounding-box
+    // overflow recorded there (same math as patchImageParagraphXml)
+    const rot = image.rotDeg ? ((Math.round(image.rotDeg) % 360) + 360) % 360 : 0
+    const rad = (rot * Math.PI) / 180
+    const bw = Math.abs(cx * Math.cos(rad)) + Math.abs(cy * Math.sin(rad))
+    const bh = Math.abs(cx * Math.sin(rad)) + Math.abs(cy * Math.cos(rad))
+    const eeX = Math.max(0, Math.round((bw - cx) / 2))
+    const eeY = Math.max(0, Math.round((bh - cy) / 2))
     const docPrId = 9000 + imageSeq
-    const pPr =
-      image.align && image.align !== 'left' ? `<w:pPr><w:jc w:val="${image.align}"/></w:pPr>` : ''
+    const ps = image.paraSpacing
+    const spacingAttrs: string[] = []
+    if (ps?.beforeTwips && ps.beforeTwips > 0)
+      spacingAttrs.push(`w:before="${Math.round(ps.beforeTwips)}"`)
+    if (ps?.afterTwips !== undefined && ps.afterTwips >= 0)
+      spacingAttrs.push(`w:after="${Math.round(ps.afterTwips)}"`)
+    if (ps?.lineTwips && ps.lineRule)
+      spacingAttrs.push(`w:line="${Math.round(ps.lineTwips)}"`, `w:lineRule="${ps.lineRule}"`)
+    // schema order inside pPr: w:spacing before w:jc
+    const spacing = spacingAttrs.length > 0 ? `<w:spacing ${spacingAttrs.join(' ')}/>` : ''
+    const jc = image.align && image.align !== 'left' ? `<w:jc w:val="${image.align}"/>` : ''
+    const pPr = spacing || jc ? `<w:pPr>${spacing}${jc}</w:pPr>` : ''
     const xml =
       `<w:p>${pPr}<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">` +
       `<wp:extent cx="${cx}" cy="${cy}"/>` +
+      `<wp:effectExtent l="${eeX}" t="${eeY}" r="${eeX}" b="${eeY}"/>` +
       `<wp:docPr id="${docPrId}" name="Picture ${docPrId}"/>` +
       '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
       '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
       '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
       `<pic:nvPicPr><pic:cNvPr id="${docPrId}" name="Picture ${docPrId}"/><pic:cNvPicPr/></pic:nvPicPr>` +
       `<pic:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
-      `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>` +
+      `<pic:spPr><a:xfrm${rot ? ` rot="${rot * 60000}"` : ''}${image.flipH ? ' flipH="1"' : ''}${image.flipV ? ' flipV="1"' : ''}><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>` +
       '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>' +
       '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
-    return image.wrap ? applyImageWrap(xml, image.wrap) : xml
+    return image.wrap
+      ? applyImageWrap(xml, image.wrap, image.posOffsetEmu, undefined, image.zOrder)
+      : xml
   }
 
   // ---- new embedded charts: chart part + workbook + relationship + drawing paragraph ----
@@ -557,9 +600,12 @@ export async function saveDocx(
   ) => {
     if (hf === undefined) return
     const refs = trailingSectPr.match(new RegExp(`<w:${kind}Reference[^>]*/>`, 'g')) ?? []
+    // non-schema w:type="odd" and untyped references count as default (mirrors parse)
     const existing =
       refs.find((r) => r.includes(`w:type="${hfType}"`)) ??
-      (hfType === 'default' ? refs.find((r) => !/w:type="/.test(r)) : undefined)
+      (hfType === 'default'
+        ? (refs.find((r) => r.includes('w:type="odd"')) ?? refs.find((r) => !/w:type="/.test(r)))
+        : undefined)
     const rId = existing ? /r:id="([^"]+)"/.exec(existing)?.[1] : undefined
     const target = rId ? relTargets.get(rId) : undefined
     if (target) {
@@ -623,7 +669,9 @@ export async function saveDocx(
       block?.originalXml?.match(/<w:sectPr[^>]*\/>|<w:sectPr[\s\S]*?<\/w:sectPr>/)?.[0] ?? ''
     const refs = sectPr.match(new RegExp(`<w:${edit.kind}Reference[^>]*/>`, 'g')) ?? []
     const existing =
-      refs.find((r) => r.includes('w:type="default"')) ?? refs.find((r) => !/w:type="/.test(r))
+      refs.find((r) => r.includes('w:type="default"')) ??
+      refs.find((r) => r.includes('w:type="odd"')) ??
+      refs.find((r) => !/w:type="/.test(r))
     const rId = existing ? /r:id="([^"]+)"/.exec(existing)?.[1] : undefined
     const target = rId ? relTargets.get(rId) : undefined
     if (target) {
@@ -877,8 +925,14 @@ export async function saveDocx(
     } else if (fb.kind === 'xml') {
       xml = fb.xml
       fbDocxIndex = fb.docxIndex
+      if (fb.replaceImage) xml = retargetImageBlip(xml, embedImageMedia(fb.replaceImage))
     } else if (fb.kind === 'chart') {
       xml = await embedChart(fb.chart, fb.extentPx)
+    } else if (fb.kind === 'images') {
+      const [first, ...rest] = fb.images.map(embedImage)
+      xml = first
+        ? first.slice(0, -6) + rest.map((x) => x.slice(x.indexOf('<w:r>'), -6)).join('') + '</w:p>'
+        : '<w:p/>'
     } else {
       xml = embedImage(fb.image)
     }
@@ -1195,8 +1249,9 @@ export async function saveDocx(
 
 /**
  * Standalone header/footer part: one centered paragraph, optional PAGE field.
- * A '#' in the text marks where the page number goes (e.g. "- # -"). Headers
- * additionally carry the page watermark shape when one is set.
+ * PAGE_MARK in the text marks where the page number goes; a user-typed '#'
+ * still counts when no PAGE_MARK exists (e.g. "- # -"). Headers additionally
+ * carry the page watermark shape when one is set.
  */
 /** Add the namespaces a VML watermark needs to the original part's root tag (existing ones untouched) */
 function withWatermarkNs(openTag: string): string {
@@ -1256,20 +1311,38 @@ function headerFooterPartXml(
     '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
   let content: string
   if (hf.paras) {
-    // rich paragraphs; the first '#' run becomes the PAGE field when enabled,
-    // every TOTAL_PAGES_MARK becomes a NUMPAGES field
-    let pageEmitted = !hf.pageNumber
+    // rich paragraphs; every PAGE_MARK becomes a PAGE field and every
+    // TOTAL_PAGES_MARK a NUMPAGES field. Only when no PAGE_MARK exists does a
+    // user-typed '#' stand in (first occurrence only — literal '#' text in a
+    // part that has real marks must stay literal).
+    const hasPageMark = hf.paras.some((p) =>
+      [p.runs, ...(p.cells?.flatMap((c) => c.paras) ?? [])].some((rs) =>
+        rs.some((r) => r.text.includes(PAGE_MARK)),
+      ),
+    )
+    let pageEmitted = !hf.pageNumber || hasPageMark
     content = hf.paras
+      // table-row paragraphs are display-only: the part's original w:tbl bytes are kept below
+      .filter((para) => !para.cells)
       .map((para) => {
-        const jc = para.align
-          ? `<w:pPr><w:jc w:val="${para.align === 'justify' ? 'both' : para.align}"/></w:pPr>`
-          : ''
+        // the parsed format, not just w:jc: hand-building it here dropped w:bidi and wrote
+        // the visual align back as the logical one, flipping RTL headers to LTR
+        const pPr = mergePPrFormat('<w:pPr/>', para)
         let runs = ''
         for (const run of para.runs) {
-          if (run.text.includes(TOTAL_PAGES_MARK) || (!pageEmitted && run.text.includes('#'))) {
+          if (
+            run.text.includes(TOTAL_PAGES_MARK) ||
+            run.text.includes(PAGE_MARK) ||
+            (!pageEmitted && run.text.includes('#'))
+          ) {
             run.text.split(TOTAL_PAGES_MARK).forEach((seg, k) => {
               if (k > 0) runs += numPagesField
-              if (!pageEmitted && seg.includes('#')) {
+              if (seg.includes(PAGE_MARK)) {
+                seg.split(PAGE_MARK).forEach((piece, j) => {
+                  if (j > 0) runs += pageField
+                  if (piece) runs += inlineRunsXml([{ ...run, text: piece }])
+                })
+              } else if (!pageEmitted && seg.includes('#')) {
                 const [before, ...rest] = seg.split('#')
                 runs +=
                   inlineRunsXml(before ? [{ ...run, text: before }] : []) +
@@ -1284,14 +1357,16 @@ function headerFooterPartXml(
             runs += inlineRunsXml([run])
           }
         }
-        return `<w:p>${jc}${runs}</w:p>`
+        return `<w:p>${pPr}${runs}</w:p>`
       })
       .join('')
     if (!pageEmitted) content += `<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${pageField}</w:p>`
   } else {
     const textWithTotal = (t: string) => t.split(TOTAL_PAGES_MARK).map(textRun).join(numPagesField)
     const runs: string[] = []
-    if (hf.pageNumber && hf.text.includes('#')) {
+    if (hf.text.includes(PAGE_MARK)) {
+      runs.push(hf.text.split(PAGE_MARK).map(textWithTotal).join(pageField))
+    } else if (hf.pageNumber && hf.text.includes('#')) {
       const [before, ...rest] = hf.text.split('#')
       runs.push(textWithTotal(before), pageField, textWithTotal(rest.join('#')))
     } else {
@@ -1353,6 +1428,10 @@ function headerFooterPartXml(
  * their original bytes (rich formatting/multiple paragraphs/inline hyperlinks are
  * preserved); only new or edited comments fall back to a plain-text rebuild.
  */
+const COMMENTS_NS =
+  'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
+  'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+
 function buildCommentsXml(comments: CommentInfo[], originalXml: string | null): string {
   const originals = new Map<string, { text: string; xml: string }>()
   if (originalXml) {
@@ -1387,12 +1466,12 @@ function buildCommentsXml(comments: CommentInfo[], originalXml: string | null): 
       return `<w:comment ${attrs}>${paras}</w:comment>`
     })
     .join('')
-  return (
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
-    '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"' +
-    ' xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">' +
-    `${body}</w:comments>`
-  )
+  // Rebuilt comments always emit w14:paraId (ensured above), so w14 must be bound even
+  // when the original root — e.g. from a non-Word producer — never declared it.
+  const ns = rootAttributes(originalXml, 'w:comments', COMMENTS_NS, {
+    w14: 'http://schemas.microsoft.com/office/word/2010/wordml',
+  })
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:comments ${ns}>${body}</w:comments>`
 }
 
 /** word/commentsExtended.xml: one commentEx per comment (reply parent-child + resolved flag) */
@@ -1479,7 +1558,17 @@ function applyEvenAndOddHeaders(xml: string, on: boolean): string {
 
 /** Set, replace or remove <w:background> (must be the first child of w:document). */
 function applyPageColor(documentXml: string, color: string | null): string {
-  let xml = documentXml.replace(/<w:background[^>]*\/>/, '')
+  // Both spellings are valid OOXML: the background is written self-closing
+  // (<w:background w:color="..."/>) or as an element pair carrying a VML fill
+  // (<w:background ...><v:background .../></w:background>). Removing only the
+  // self-closing form left the paired copy behind, so a save emitted two
+  // w:background children; CT_Document admits one and Word then reports the
+  // file as corrupt. Strip the pair whole, VML child included, and re-emit the
+  // canonical self-closing form, for the same reason stripElement() does.
+  let xml = documentXml.replace(
+    /<w:background[^>]*\/>|<w:background[^>]*>[\s\S]*?<\/w:background>/g,
+    '',
+  )
   if (color) {
     xml = xml.replace(/(<w:document[^>]*>)/, `$1<w:background w:color="${escapeXmlAttr(color)}"/>`)
   }
@@ -1504,4 +1593,33 @@ function nextImageSeq(zip: JSZip): number {
     if (m) max = Math.max(max, parseInt(m[1], 10))
   }
   return max + 1
+}
+
+/**
+ * Re-point a drawing paragraph's first <a:blip> at a new image relationship
+ * (external r:link becomes embedded) and drop a stale <a:srcRect> crop — the
+ * editor shows the full image, so a Word-authored crop window applied to the
+ * swapped bytes would show an arbitrary region.
+ */
+function retargetImageBlip(xml: string, rId: string): string {
+  const blip = /<a:blip\b[^>]*\/?>/.exec(xml)
+  if (!blip) return xml
+  let tag = blip[0]
+  // Word "insert and link" pictures carry both attributes: a surviving r:link
+  // would let Word refresh from the old external file, discarding the swap
+  if (/r:embed="/.test(tag))
+    tag = tag.replace(/r:embed="[^"]*"/, `r:embed="${rId}"`).replace(/\s+r:link="[^"]*"/, '')
+  else if (/r:link="/.test(tag)) tag = tag.replace(/r:link="[^"]*"/, `r:embed="${rId}"`)
+  else tag = tag.replace(/<a:blip\b/, `<a:blip r:embed="${rId}"`)
+  return (
+    (xml.slice(0, blip.index) + tag + xml.slice(blip.index + blip[0].length))
+      .replace(/<a:srcRect\b[^>]*\/>/, '')
+      // A non-default fill window would clip the swapped bytes the same way a
+      // crop would — reset it (the editor clears its imageFillRect in step)
+      .replace(/<a:fillRect\b[^>]+\/>/, '<a:fillRect/>')
+      // The replacement is always raster and Word prefers a leftover Office-2016
+      // <asvg:svgBlip> extension over the retargeted r:embed — drop the extension
+      .replace(/<a:ext\b[^>]*>\s*<\w+:svgBlip\b[\s\S]*?<\/a:ext>/, '')
+      .replace(/<a:extLst>\s*<\/a:extLst>/, '')
+  )
 }

@@ -182,6 +182,7 @@ body {
 
 .doc-editor th,
 .doc-editor td {
+  overflow-wrap: anywhere;
   border: 1px solid #d0d5db;
   padding: 5px 10px;
 }
@@ -1998,4 +1999,35 @@ body {
 
 .md-block-menu-item.danger:hover {
   background: #fde8e8;
+}
+
+/* Save feedback shared by the quick-access and File > Save buttons. */
+.save-loading-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  box-sizing: border-box;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: save-loading-spin 0.7s linear infinite;
+}
+
+.markdown-file-menu .save-menu-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@keyframes save-loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .save-loading-spinner {
+    animation-duration: 1.4s;
+  }
 }

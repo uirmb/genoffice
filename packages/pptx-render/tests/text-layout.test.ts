@@ -1,8 +1,13 @@
 import { describe, it, expect } from 'vitest'
-import { HeuristicMetrics, OpentypeMetrics, type OpentypeFontLike } from '../src/metrics'
+import {
+  HeuristicMetrics,
+  OpentypeMetrics,
+  type FontMetricsProvider,
+  type OpentypeFontLike,
+} from '../src/metrics'
 import { layoutText } from '../src/text-layout'
 import { makeViewport } from '../src/coords'
-import type { TextBody } from '@genoffice/pptx-engine'
+import type { TextBody, Paragraph } from '@genoffice/pptx-engine'
 
 const vp = makeViewport({ cx: 9525 * 1000, cy: 9525 * 1000 }, 1000) // scale 1
 
@@ -54,6 +59,12 @@ describe('2.3 metrics', () => {
     const met = om.metrics(real)
     expect(met.ascent).toBeCloseTo(80, 4)
     expect(met.descent).toBeCloseTo(20, 4)
+    expect(met.lineHeight).toBeCloseTo(100, 4)
+    // hhea lineGap becomes external leading (advances lines, outside the line box)
+    const om2 = new OpentypeMetrics(() => ({ ...fakeFont, lineGap: 100 }))
+    const met2 = om2.metrics(real)
+    expect(met2.lineHeight).toBeCloseTo(100, 4)
+    expect(met2.externalLeading).toBeCloseTo(10, 4)
     // Unknown fonts fall back to the heuristic (no throw)
     const unknown = { fontFamily: 'Nope', fontSizePx: 100, bold: false, italic: false }
     expect(om.measure('ab', unknown)).toBeGreaterThan(0)
@@ -718,5 +729,307 @@ describe('vertical layout latin word rotation', () => {
     // Rotated word anchors stay within the column (not outside the content area)
     expect(rotated[0]!.x).toBeGreaterThan(0)
     expect(rotated[0]!.x).toBeLessThanOrEqual(300)
+  })
+})
+
+describe('text highlight propagation', () => {
+  it('run highlight lands on every glyph run split from it, others stay clean', () => {
+    const layout = layoutText({
+      body: body({
+        paragraphs: [
+          {
+            runs: [
+              { text: 'marked text', fontSize: 18, highlight: '#FF0000' },
+              { text: ' plain', fontSize: 18 },
+            ],
+          },
+        ],
+      }),
+      boxWidthPx: 400,
+      boxHeightPx: 200,
+      metrics: new HeuristicMetrics(),
+      vp,
+    })
+    const runs = layout.lines.flatMap((l) => l.runs)
+    const marked = runs.filter((r) => r.highlight)
+    expect(marked.length).toBeGreaterThan(0)
+    expect(marked.every((r) => r.highlight === '#FF0000')).toBe(true)
+    expect(marked.map((r) => r.text).join('')).toBe('marked text')
+    expect(
+      runs
+        .filter((r) => !r.highlight)
+        .map((r) => r.text)
+        .join(''),
+    ).toBe(' plain')
+  })
+})
+
+describe('table cell edge spacing (trimEdgeSpacing)', () => {
+  const paras = [
+    { runs: [{ text: 'first', fontSize: 12 }], spaceBefore: 10, spaceAfter: 10 },
+    { runs: [{ text: 'last', fontSize: 12 }], spaceBefore: 10, spaceAfter: 10 },
+  ]
+  it('drops the first space-before and last space-after only', () => {
+    const plain = layoutText({
+      body: body({ paragraphs: paras }),
+      boxWidthPx: 400,
+      boxHeightPx: 200,
+      metrics: new HeuristicMetrics(),
+      vp,
+    })
+    const trimmed = layoutText({
+      body: body({ paragraphs: paras }),
+      boxWidthPx: 400,
+      boxHeightPx: 200,
+      metrics: new HeuristicMetrics(),
+      vp,
+      trimEdgeSpacing: true,
+    })
+    // Table cells omit both outer 10pt edges.
+    expect(plain.contentHeight - trimmed.contentHeight).toBeCloseTo((20 * 96) / 72, 1)
+    // inner spacing (after-first + before-last) is kept
+    expect(trimmed.lines[1]!.top - (trimmed.lines[0]!.top + trimmed.lines[0]!.height)).toBeCloseTo(
+      (20 * 96) / 72,
+      1,
+    )
+    // first line starts at the very top
+    expect(trimmed.lines[0]!.top).toBe(0)
+  })
+})
+
+describe('autofit ignores trailing blank paragraphs', () => {
+  it('keeps the stored scale when only trailing blanks overflow', () => {
+    // 3 content lines fit the box; 4 trailing blanks push contentHeight past it
+    const paragraphs = [
+      { runs: [{ text: 'one', fontSize: 18 }] },
+      { runs: [{ text: 'two', fontSize: 18 }] },
+      { runs: [{ text: 'three', fontSize: 18 }] },
+      { runs: [] },
+      { runs: [] },
+      { runs: [] },
+      { runs: [] },
+    ]
+    const layout = layoutText({
+      body: body({ paragraphs, autofit: 'shrink' }),
+      boxWidthPx: 400,
+      boxHeightPx: 100,
+      metrics: new HeuristicMetrics(),
+      vp,
+    })
+    expect(layout.fontScale).toBe(1)
+  })
+  it('still shrinks when real content overflows', () => {
+    const paragraphs = Array.from({ length: 12 }, () => ({
+      runs: [{ text: 'line of text', fontSize: 18 }],
+    }))
+    const layout = layoutText({
+      body: body({ paragraphs, autofit: 'shrink' }),
+      boxWidthPx: 400,
+      boxHeightPx: 100,
+      metrics: new HeuristicMetrics(),
+      vp,
+    })
+    expect(layout.fontScale).toBeLessThan(1)
+  })
+})
+
+describe('buAutoNum startAt', () => {
+  const m = new HeuristicMetrics()
+  const style = { fontFamily: 'Arial', fontSizePx: 20, bold: false, italic: false }
+  const para = (text: string, startAt?: number) => ({
+    runs: [{ text, ...style, fontSize: 20 }],
+    bullet: { type: 'number' as const, ...(startAt != null ? { startAt } : {}) },
+    marL: 457200,
+    indent: -457200,
+  })
+
+  it('starts the sequence at startAt and continues from there', () => {
+    const layout = layoutText({
+      body: body({ paragraphs: [para('first', 3), para('second')] as any }),
+      boxWidthPx: 800,
+      boxHeightPx: 200,
+      metrics: m,
+      vp,
+    })
+    const bullets = layout.lines
+      .map((l) => l.runs.find((r: any) => r.isBullet))
+      .filter(Boolean)
+      .map((r: any) => r.text)
+    expect(bullets).toEqual(['3.', '4.'])
+  })
+
+  it('defaults to 1 without startAt', () => {
+    const layout = layoutText({
+      body: body({ paragraphs: [para('only')] as any }),
+      boxWidthPx: 800,
+      boxHeightPx: 200,
+      metrics: m,
+      vp,
+    })
+    const b = layout.lines[0]!.runs.find((r: any) => r.isBullet) as any
+    expect(b.text).toBe('1.')
+  })
+})
+
+describe('lnSpc > 100%: excess spacing sits above the glyphs', () => {
+  const m = new HeuristicMetrics()
+  const style = { fontFamily: 'Arial', fontSizePx: 20, bold: false, italic: false }
+  const para = (text: string, lineHeight?: number) => ({
+    runs: [{ text, ...style, fontSize: 20 }],
+    ...(lineHeight != null ? { lineHeight } : {}),
+  })
+
+  it('150% spacing pushes the first baseline down by the half-line excess', () => {
+    const single = layoutText({
+      body: body({ paragraphs: [para('watermark')] as any }),
+      boxWidthPx: 800,
+      boxHeightPx: 400,
+      metrics: m,
+      vp,
+    })
+    const spaced = layoutText({
+      body: body({ paragraphs: [para('watermark', 150)] as any }),
+      boxWidthPx: 800,
+      boxHeightPx: 400,
+      metrics: m,
+      vp,
+    })
+    // PowerPoint model (48pt probe): explicit pct spacing places the baseline at
+    // 0.7333 x the line box, ignoring font metrics; single spacing bottom-anchors
+    // (box - descent). Heuristic metrics: descent 0.2em.
+    const b1 = single.lines[0]!.runs[0]!.baselineY
+    const b2 = spaced.lines[0]!.runs[0]!.baselineY
+    expect(single.lines[0]!.height).toBeCloseTo(spaced.lines[0]!.height / 1.5, 1)
+    expect(b1).toBeCloseTo(single.lines[0]!.height - 0.2 * (single.lines[0]!.height / 1.2), 1)
+    expect(b2).toBeCloseTo(spaced.lines[0]!.height * (0.88 / 1.2), 1)
+  })
+
+  it('sub-100% spacing shrinks the box and lifts the baseline with it (ink may poke above)', () => {
+    const tight = layoutText({
+      body: body({ paragraphs: [para('text', 70)] as any }),
+      boxWidthPx: 800,
+      boxHeightPx: 400,
+      metrics: m,
+      vp,
+    })
+    const single = layoutText({
+      body: body({ paragraphs: [para('text')] as any }),
+      boxWidthPx: 800,
+      boxHeightPx: 400,
+      metrics: m,
+      vp,
+    })
+    expect(tight.lines[0]!.height).toBeCloseTo(single.lines[0]!.height * 0.7, 1)
+    // generic law: baseline = 0.7333 x box — above the single-spacing baseline
+    expect(tight.lines[0]!.runs[0]!.baselineY).toBeCloseTo(tight.lines[0]!.height * (0.88 / 1.2), 1)
+    expect(tight.lines[0]!.runs[0]!.baselineY).toBeLessThan(single.lines[0]!.runs[0]!.baselineY)
+  })
+})
+
+describe('bodyPr numCol columns', () => {
+  it('flows lines into the next column when the box height is exceeded', () => {
+    const paras = Array.from({ length: 8 }, (_, i) => ({
+      runs: [{ text: `p${i}`, fontSize: 20 }],
+    }))
+    const layout = layoutText({
+      body: { ...body({ paragraphs: paras }), numCol: 2, spcCol: 0 },
+      boxWidthPx: 400,
+      boxHeightPx: 4 * 20 * (96 / 72) * 1.2 + 2, // fits 4 lines per column
+      metrics: new HeuristicMetrics(),
+      vp,
+    })
+    const xs = layout.lines.map((l) => l.runs[0]!.x)
+    // First 4 lines in column 1 (x < 200), rest shifted a full column stride right
+    expect(xs.slice(0, 4).every((x) => x < 200)).toBe(true)
+    expect(xs.slice(4).every((x) => x >= 200)).toBe(true)
+    // Column 2 restarts at the top, baselines rebased with the line tops
+    expect(layout.lines[4]!.top).toBe(0)
+    expect(layout.lines[4]!.runs[0]!.baselineY).toBeLessThan(layout.lines[3]!.runs[0]!.baselineY)
+    expect(layout.contentHeight).toBeCloseTo(layout.lines[3]!.top + layout.lines[3]!.height, 1)
+  })
+
+  it('single column behavior unchanged when numCol absent', () => {
+    const layout = layoutText({
+      body: body({ paragraphs: [{ runs: [{ text: 'x', fontSize: 20 }] }] }),
+      boxWidthPx: 400,
+      boxHeightPx: 100,
+      metrics: new HeuristicMetrics(),
+      vp,
+    })
+    expect(layout.lines.length).toBe(1)
+  })
+})
+
+describe('hard-break measurement cost (#1007)', () => {
+  const m = new HeuristicMetrics()
+  const style = { fontFamily: 'Arial', fontSizePx: 32, bold: false, italic: false }
+  const w = (t: string) => m.measure(t, style)
+
+  /** HeuristicMetrics plus a tally of how much text the layout asked to measure. */
+  const counting = () => {
+    let calls = 0
+    let chars = 0
+    const provider: FontMetricsProvider = {
+      metrics: (s) => m.metrics(s),
+      measure: (text, s) => {
+        calls++
+        chars += [...text].length
+        return m.measure(text, s)
+      },
+    }
+    return { provider, stats: () => ({ calls, chars }) }
+  }
+
+  const layoutOf = (
+    text: string,
+    boxWidthPx: number,
+    metrics: FontMetricsProvider,
+    para: Partial<Paragraph> = {},
+  ) =>
+    layoutText({
+      body: body({ paragraphs: [{ runs: [{ text, fontSize: 24 }], ...para }] }),
+      boxWidthPx,
+      boxHeightPx: 200_000,
+      metrics,
+      vp,
+    }).lines.map((l) => l.runs.map((r) => r.text).join(''))
+
+  it('measures an over-long word linearly instead of re-measuring the whole buffer', () => {
+    // One word, no spaces, 4000 clusters in a box that holds 100. The old code
+    // re-measured the whole buffer for every grapheme (~40 lines x 1+2+..+100),
+    // so the characters handed to measure grew quadratically; a linear layout
+    // pass measures each line once.
+    const cluster = w('\uac00')
+    const perLine = 100
+    const pattern = '\uac00\uB098\uB2E4\uB77C\uB9C8\uBC14\uC0AC\uC544'
+    const text = pattern.repeat(500)
+    const n = [...text].length
+    expect(n).toBe(4000)
+    const c = counting()
+    const out = layoutOf(text, cluster * perLine, c.provider)
+    expect(out).toHaveLength(n / perLine)
+    expect([...out[0]!].length).toBe(perLine)
+    expect(out.join('')).toBe(text)
+    expect(c.stats().chars).toBeLessThan(n * 10)
+  })
+
+  it('letter spacing on an over-long word also measures linearly', () => {
+    const cluster = w('\uac00')
+    const text = '\uac00\uB098\uB2E4\uB77C'.repeat(1000)
+    const n = [...text].length
+    const c = counting()
+    const out = layoutOf(text, cluster * 100, c.provider, {
+      runs: [{ text, fontSize: 24, letterSpacing: 2 }],
+    })
+    expect(out.length).toBeGreaterThan(1)
+    expect(out.join('')).toBe(text)
+    // the letter-spacing term used to be recomputed over the whole buffer too
+    expect(c.stats().chars).toBeLessThan(n * 10)
+  })
+
+  it('a word that fits on one line is never hard-broken', () => {
+    const text = '\uac00\uB098\uB2E4'
+    const c = counting()
+    expect(layoutOf(text, w(text) + 1, c.provider)).toEqual([text])
   })
 })

@@ -182,6 +182,11 @@ textarea:disabled {
   background: var(--surface);
 }
 
+/* Only lift a ribbon-hosted list above the grid, never above a modal. */
+body:not(:has(.dialog-backdrop)) .excel-header:has(.menu-select-drop) {
+  z-index: 1500;
+}
+
 .ribbon-tabs {
   display: flex;
   align-items: center;
@@ -4420,4 +4425,33 @@ textarea:focus {
 #univer-container.sheet-shape-drawing,
 #univer-container.sheet-shape-drawing * {
   cursor: crosshair !important;
+}
+
+/* Save feedback shared by the quick-access and File > Save buttons. */
+.save-loading-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  box-sizing: border-box;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: save-loading-spin 0.7s linear infinite;
+}
+
+.file-menu-save > .save-loading-spinner {
+  margin-right: 6px;
+}
+
+@keyframes save-loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .save-loading-spinner {
+    animation-duration: 1.4s;
+  }
 }

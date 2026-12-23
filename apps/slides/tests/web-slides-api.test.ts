@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import type { OfficeHostApi, SaveDocumentInput } from '@genoffice/office-host-api'
 import { OFFICE_PROTOCOL_VERSION, type HostToEditorMessage } from '@genoffice/office-protocol'
 import type { EditorIframeBridge } from '@genoffice/web-runtime'
-import { createBlankPptx } from '@genoffice/pptx-engine'
+import { createBlankPptx, openPptx } from '@genoffice/pptx-engine'
 import { createSlidesWebController } from '../src/web/slides-api'
 
 const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
@@ -83,6 +83,50 @@ function createHarness() {
 }
 
 describe('Slides Web host adapter', () => {
+  it('round-trips 3D chart edits through the host and blocks changes in view mode', async () => {
+    const { controller, host, saveDocument, emit } = createHarness()
+    const api = controller.slidesApi
+    await api.newBlank(960)
+    const op = {
+      slideIndex: 0,
+      kind: 'bar3D' as const,
+      categories: ['A', 'B'],
+      series: [{ name: 'Sales', values: [2, 3] }],
+      xPx: 10,
+      yPx: 20,
+      wPx: 480,
+      hPx: 320,
+      fitWidthPx: 960,
+    }
+    const added = await api.addChart(op)
+    expect(added?.slide.nodes.find((n) => n.type === 'chart')).toMatchObject({
+      styleInfo: { kind: 'bar3D' },
+    })
+    expect(host.setDirty).toHaveBeenCalledWith(true)
+    const change = {
+      slideIndex: 0,
+      sourceId: added!.sourceId,
+      kind: 'pie3D' as const,
+      series: [{ name: 'Sales', values: [5, 4] }],
+      colorScheme: 'colorful',
+    }
+    const edited = await api.editChart(change)
+    expect(edited?.slide.nodes.find((n) => n.type === 'chart')).toMatchObject({
+      styleInfo: { kind: 'pie3D' },
+    })
+    expect(await api.getChartData(0, edited!.sourceId!)).toMatchObject({ series: change.series })
+    expect((await api.save()).ok).toBe(true)
+    const reopened = await openPptx(new Uint8Array(saveDocument.mock.calls[0]![0].bytes))
+    const chart = reopened.deck.slides[0]!.elements.find((el) => el.type === 'chart')
+    expect(chart).toMatchObject({
+      chart: { kind: 'pie', pseudo3D: true, series: [{ values: [5, 4] }] },
+    })
+    emit({ protocol: OFFICE_PROTOCOL_VERSION, type: 'office:set-mode', payload: { mode: 'view' } })
+    expect(await api.addChart(op)).toBeNull()
+    expect(await api.editChart({ ...change, sourceId: edited!.sourceId! })).toBeNull()
+    controller.destroy()
+  })
+
   it('starts an App Center blank deck, persists it as a new document, and switches mode/locale live', async () => {
     const { controller, host, saveDocument, send, emit } = createHarness()
 
@@ -159,6 +203,54 @@ describe('Slides Web host adapter', () => {
       text: 'should not edit',
     })
     expect(blocked).toBeNull()
+
+    controller.destroy()
+  })
+
+  it('keeps a Host-prebound desktop file bound through blank deck creation and save', async () => {
+    const { controller, host, saveDocument, emit } = createHarness()
+    const pendingOpen = controller.slidesApi.consumePendingOpen(960)
+
+    emit({
+      protocol: OFFICE_PROTOCOL_VERSION,
+      type: 'office:new',
+      requestId: 'new-prebound-pptx',
+      payload: {
+        kind: 'pptx',
+        mode: 'edit',
+        file: {
+          id: 'desktop-pptx-1',
+          nodeId: 'desktop-pptx-1',
+          parentId: 'desktop-folder',
+          name: '桌面新建演示文稿.pptx',
+          mimeType: PPTX_MIME,
+          size: 0,
+          version: null,
+          transport: 'buffer',
+        },
+      },
+    })
+
+    expect(await pendingOpen).toBeNull()
+    expect(host.setTitle).toHaveBeenLastCalledWith('桌面新建演示文稿.pptx')
+
+    const blank = await controller.slidesApi.newBlank(960)
+    expect(blank.slides).toHaveLength(1)
+    expect(host.setTitle).toHaveBeenLastCalledWith('桌面新建演示文稿.pptx')
+
+    expect((await controller.slidesApi.save()).ok).toBe(true)
+    const firstSave = saveDocument.mock.calls[0]?.[0]
+    expect(firstSave).toEqual(
+      expect.objectContaining({
+        mode: 'save',
+        file: expect.objectContaining({
+          id: 'desktop-pptx-1',
+          nodeId: 'desktop-pptx-1',
+          name: '桌面新建演示文稿.pptx',
+        }),
+      }),
+    )
+    expect(firstSave?.newDocument).not.toBe(true)
 
     controller.destroy()
   })
@@ -314,4 +406,73 @@ describe('Slides Web host adapter', () => {
 
     controller.destroy()
   })
+})
+
+it('publishes dirty transitions once and unsubscribes the ribbon listener', () => {
+  const { controller } = createHarness()
+  const changes = vi.fn()
+  const stop = controller.slidesApi.onDirtyChanged!(changes)
+  controller.slidesApi.reportDirtyChange!(true)
+  controller.slidesApi.reportDirtyChange!(true)
+  controller.slidesApi.reportDirtyChange!(false)
+  stop()
+  controller.slidesApi.reportDirtyChange!(true)
+  expect(changes.mock.calls).toEqual([[true], [false]])
+  controller.destroy()
+})
+
+it('imports a presentation as an unbound copy, then saves against the new UC node', async () => {
+  const { host, controller, saveDocument, saveHistoryVersion } = createHarness()
+  const blank = arrayBufferOf(await createBlankPptx())
+  class Converter {
+    onmessage?: (event: { data: Uint8Array }) => void
+    postMessage() {
+      this.onmessage?.({ data: new Uint8Array(blank) })
+    }
+    terminate() {}
+  }
+  vi.stubGlobal('Worker', Converter)
+  try {
+    const api = controller.slidesApi
+    vi.mocked(host.pickDocument!).mockResolvedValueOnce({
+      status: 'selected',
+      selectionId: 'legacy',
+      file: {
+        id: 'source',
+        nodeId: 'source',
+        tenantId: 'tenant',
+        parentId: 'folder',
+        name: 'legacy.PPT',
+        mimeType: 'application/vnd.ms-powerpoint',
+        version: 'v7',
+        transport: 'buffer',
+        bytes: blank,
+        size: blank.byteLength,
+      },
+    })
+    expect(await api.openPptx(960)).toMatchObject({ importedCopy: true })
+    expect(host.confirmDocumentOpened).not.toHaveBeenCalled()
+    expect(host.releasePickedDocument).toHaveBeenCalledExactlyOnceWith('legacy')
+    expect(await api.saveHistoryVersion!()).toMatchObject({ ok: false })
+    expect(saveHistoryVersion).not.toHaveBeenCalled()
+    await api.save()
+    await api.save()
+    const first = saveDocument.mock.calls[0]![0]
+    expect(first).toMatchObject({
+      mode: 'saveAs',
+      newDocument: true,
+      baseVersion: null,
+      file: { name: 'legacy.pptx', version: null },
+    })
+    expect(first.file.id).not.toBe('source')
+    for (const key of ['nodeId', 'tenantId', 'parentId']) expect(first.file).not.toHaveProperty(key)
+    expect(saveDocument.mock.calls[1]![0]).toMatchObject({
+      mode: 'save',
+      baseVersion: 'v2',
+      file: { id: 'ppt-created' },
+    })
+  } finally {
+    controller.destroy()
+    vi.unstubAllGlobals()
+  }
 })
